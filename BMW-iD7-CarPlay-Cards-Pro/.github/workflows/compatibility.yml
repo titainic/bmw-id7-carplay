@@ -1,0 +1,20 @@
+name: Compatibility checks
+on:
+  push:
+  pull_request:
+jobs:
+  status-compatibility:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: ['8.16.2', '22']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: node --check components/dashboard_cards.js
+      - run: node --check tools/carplay-cards-pro/files/dashboard_cards.js
+      - run: node tests/active-map.test.js
+      - run: node scripts/build-mgu-package.js
+      - run: git diff --exit-code

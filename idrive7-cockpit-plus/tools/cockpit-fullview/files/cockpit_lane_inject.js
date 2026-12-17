@@ -1,0 +1,700 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Hyperionism (ID7 Cockpit+ Contributors)
+//
+// Clean-room on-demand BMW OEM native lane injector for Amap (AutoNavi).
+// Runs as User=cia_13002 (CarPlay UID) so BMW's ProjectedModeGuiding service
+// accepts lane guidance updates when the user explicitly selects OEM lane mode.
+// Dormant (0% CPU, zero SOME/IP calls) unless control.json sets
+// laneOutputMode="oem" AND state.json reports app="amap" with valid lanes.
+// Strict Node 8.16.2 / ES2017, zero external dependencies, zero BMW schema shipped.
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const childProcess = require('child_process');
+
+const DEFAULT_SHM_DIR = '/dev/shm/cockpit-vision';
+const IFACES_PATH = '/etc/oap/someip/someip-interfaces.json';
+const PMG_IFACE = 'de.bmw.infotainment.navigation.projectedmodeguiding.ProjectedModeGuiding';
+const GUIDANCE_IFACE = 'de.bmw.infotainment.navigation.guiding.Guidance';
+
+// Clean-room runtime schema converter from MGU's /etc/oap/someip/someip-interfaces.json
+function buildInterfaceSchema(all, ifName) {
+    if (!all || !all.interfaces || !all.interfaces[ifName]) return null;
+    const dt = all.datatypes || {};
+    function collectMembers(def) {
+        let list = def.extends && dt[def.extends] ? collectMembers(dt[def.extends]) : [];
+        (def.members || []).forEach((m) => {
+            const s = resolveRef(m);
+            list.push(Object.assign({ n: m.name }, s));
+        });
+        return list;
+    }
+    function resolveRef(m) {
+        let s = resolveType(m.dataRef);
+        if (m.stringEncoding && /16/.test(m.stringEncoding)) s = Object.assign({}, s, { t: 'Utf16D' });
+        if (m.stringEncoding === 'utf16be') s = Object.assign({}, s, { bo: true });
+        if (m.defaultValue !== undefined) s = Object.assign({}, s, { d: m.defaultValue });
+        if (m.bitWidth !== undefined) s = Object.assign({}, s, { bw: m.bitWidth });
+        if (m.dimension) {
+            const a = { t: 'ArrayD', e: s };
+            if (m.arrayMinLength !== undefined) a.nl = m.arrayMinLength;
+            if (m.arrayMaxLength !== undefined) a.xl = m.arrayMaxLength;
+            return a;
+        }
+        return s;
+    }
+    function resolveType(name) {
+        const def = dt[name];
+        if (!def) return { t: name };
+        let s;
+        if (def.type === 'struct') s = { t: 'Struct', e: collectMembers(def) };
+        else if (def.type === 'union') s = { t: 'Union', e: (def.members || []).map((m) => Object.assign({ n: m.name }, resolveRef(m))) };
+        else if (def.type === 'enum') {
+            s = { t: 'Enum', e: def.items || {} };
+            if (def.enumWidth !== undefined && def.enumWidth !== 4) s.w = def.enumWidth;
+        } else if (def.type === 'map') s = { t: 'Map', k: resolveType(def.keyDataRef), v: resolveType(def.valueDataRef) };
+        else if (def.type === 'array') s = resolveRef(Object.assign({}, def, { dataRef: def.dataRef, dimension: 1 }));
+        else if (def.type === 'typedef') s = resolveRef(def);
+        else s = { t: name };
+        if (def.defaultValue !== undefined) s.d = def.defaultValue;
+        if (def.bitWidth !== undefined) s.bw = def.bitWidth;
+        return s;
+    }
+    function buildArgs(list) {
+        return Array.isArray(list) && list.length ? { t: 'Struct', e: list.map((m) => Object.assign({ n: m.name }, resolveRef(m))) } : {};
+    }
+    const iface = all.interfaces[ifName];
+    const out = {
+        name: iface.name,
+        serviceId: iface.serviceId,
+        version: iface.version,
+        instances: (all.instanceIDs && all.instanceIDs[ifName]) || {},
+        methods: {},
+        fields: {},
+        events: {},
+        eventGroups: { fields: {}, events: {} },
+    };
+    Object.keys(iface.methods || {}).forEach((k) => {
+        const m = iface.methods[k];
+        out.methods[k] = { id: m.methodId, schema: buildArgs(m.inputs), retSchema: buildArgs(m.outputs) };
+        if (m.fireAndForget) out.methods[k].fireAndForget = true;
+        if (m.reliable) out.methods[k].reliable = true;
+    });
+    Object.keys(iface.fields || {}).forEach((k) => {
+        const f = iface.fields[k];
+        const o = { schema: resolveRef(f) };
+        if (f.getter) o.getter = { id: f.getter.id };
+        if (f.setter) o.setter = { id: f.setter.id };
+        if (f.notifier) {
+            o.event = { id: f.notifier.id, groups: f.notifier.eventgroups };
+            out.eventGroups.fields[f.notifier.id] = f.notifier.eventgroups;
+        }
+        out.fields[k] = o;
+    });
+    Object.keys(iface.events || {}).forEach((k) => {
+        const e = iface.events[k];
+        out.events[k] = { id: e.eventId, groups: e.eventgroups, schema: buildArgs(e.outputs) };
+        if (e.selective) out.events[k].selective = true;
+        out.eventGroups.events[e.eventId] = e.eventgroups;
+    });
+    return out;
+}
+
+function zeroValue(s) {
+    if (!s || typeof s !== 'object') return 0;
+    if (s.t === 'Struct') {
+        const o = {};
+        (s.e || []).forEach((m) => { o[m.n] = zeroValue(m); });
+        return o;
+    }
+    if (s.t === 'Union') {
+        const u = {};
+        if (s.e && s.e.length) u[s.e[0].n] = zeroValue(s.e[0]);
+        return u;
+    }
+    if (s.t === 'Enum') {
+        const ks = Object.keys(s.e || {});
+        const z = ks.filter((k) => s.e[k] === 0);
+        return z.length ? z[0] : (ks[0] || 'NONE');
+    }
+    if (s.t === 'ArrayD') return [];
+    if (s.t === 'Map') return {};
+    if (s.t === 'Bool') return false;
+    if (s.t === 'Utf8D' || s.t === 'Utf16D') return '';
+    if (s.t === 'ByteBuffer') return [];
+    if (s.t === 'UInt64' || s.t === 'Int64') return '0';
+    return 0;
+}
+
+function findLaneEndpoint(schema) {
+    if (!schema) return null;
+    if (schema.fields && schema.fields.currentLaneGuiding && schema.fields.currentLaneGuiding.setter) {
+        return { kind: 'setter', name: 'currentLaneGuiding', argSchema: schema.fields.currentLaneGuiding.schema };
+    }
+    const methods = schema.methods || {};
+    const names = Object.keys(methods);
+    const preferred = ['updateCurrentLaneGuiding', 'updateLaneGuiding', 'setCurrentLaneGuiding', 'setLaneGuiding'];
+    for (let i = 0; i < preferred.length; i++) {
+        if (methods[preferred[i]]) {
+            return { kind: 'method', name: preferred[i], argSchema: methods[preferred[i]].schema };
+        }
+    }
+    for (let i = 0; i < names.length; i++) {
+        if (/lane/i.test(names[i])) {
+            return { kind: 'method', name: names[i], argSchema: methods[names[i]].schema };
+        }
+    }
+    const fields = schema.fields || {};
+    const fNames = Object.keys(fields);
+    for (let i = 0; i < fNames.length; i++) {
+        if (/lane/i.test(fNames[i]) && fields[fNames[i]] && fields[fNames[i]].setter) {
+            return { kind: 'setter', name: fNames[i], argSchema: fields[fNames[i]].schema };
+        }
+    }
+    return null;
+}
+
+function summarizeLaneSchema(schema) {
+    if (!schema) return '';
+    const parts = [];
+    const fields = schema.fields || {};
+    Object.keys(fields).forEach((k) => {
+        if (/lane|guid|event/i.test(k)) {
+            const f = fields[k] || {};
+            const fl = (f.getter ? 'G' : '') + (f.setter ? 'S' : '') + (f.event ? 'N' : '');
+            parts.push('f:' + k + '[' + fl + ']');
+        }
+    });
+    const methods = schema.methods || {};
+    Object.keys(methods).forEach((k) => {
+        if (/lane|guid|event/i.test(k)) {
+            parts.push('m:' + k);
+        }
+    });
+    return parts.slice(0, 16).join(',');
+}
+
+function pickEnumVal(enumSchema, candidate) {
+    if (!enumSchema || enumSchema.t !== 'Enum' || !enumSchema.e) return candidate;
+    if (enumSchema.e[candidate] !== undefined) return candidate;
+    const ks = Object.keys(enumSchema.e);
+    return ks.length ? ks[0] : candidate;
+}
+
+function buildLaneStruct(laneSchema, parsedLanes, uid) {
+    const base = zeroValue(laneSchema);
+    if (!laneSchema || laneSchema.t !== 'Struct' || !Array.isArray(laneSchema.e)) return base;
+    const rowsField = laneSchema.e.filter((m) => m.n === 'rows')[0];
+    if (!rowsField || rowsField.t !== 'ArrayD' || !rowsField.e) return base;
+    if (!Array.isArray(parsedLanes) || !parsedLanes.length) {
+        base.rows = [];
+        return base;
+    }
+    const rowSchema = rowsField.e;
+    const row = zeroValue(rowSchema);
+    const rowFields = Array.isArray(rowSchema.e) ? rowSchema.e : [];
+    const uidField = rowFields.filter((m) => m.n === 'uid')[0];
+    if (uidField) row.uid = (uidField.t === 'UInt64' || uidField.t === 'Int64' || uidField.t === 'Utf8D') ? String(uid) : Number(uid);
+
+    const lanesField = rowFields.filter((m) => m.n === 'lanes')[0];
+    if (lanesField && lanesField.t === 'ArrayD' && lanesField.e) {
+        const itemSchema = lanesField.e;
+        const itemFields = Array.isArray(itemSchema.e) ? itemSchema.e : [];
+        const fDir = itemFields.filter((m) => m.n === 'directionToFollow')[0];
+        const fDirs = itemFields.filter((m) => m.n === 'directionsToFollow')[0];
+        const fOthers = itemFields.filter((m) => m.n === 'otherDirections')[0];
+        const fHi = itemFields.filter((m) => m.n === 'isHighlighted' || m.n === 'highlight')[0];
+        const fInfo = itemFields.filter((m) => m.n === 'additionalLaneInfo')[0];
+
+        row.lanes = parsedLanes.slice(0, 8).map((pl) => {
+            const it = zeroValue(itemSchema);
+            const follows = Array.isArray(pl.follows) ? pl.follows : [];
+            const others = Array.isArray(pl.others) ? pl.others : [];
+            if (fDir) it[fDir.n] = pickEnumVal(fDir, follows[0] || 'NONE');
+            if (fDirs && fDirs.e) it[fDirs.n] = follows.map((d) => pickEnumVal(fDirs.e, d));
+            if (fOthers && fOthers.e) it[fOthers.n] = others.map((d) => pickEnumVal(fOthers.e, d));
+            if (fHi) it[fHi.n] = Boolean(pl.hi);
+            if (fInfo) it[fInfo.n] = pickEnumVal(fInfo, 'NONE');
+            return it;
+        });
+    }
+
+    const recField = rowFields.filter((m) => m.n === 'recommendedCarPositionLaneIndex' || m.n === 'recommendedLaneIndex')[0];
+    if (recField) {
+        let recIdx = -1;
+        for (let i = 0; i < parsedLanes.length; i++) {
+            if (parsedLanes[i].hi) { recIdx = i; break; }
+        }
+        if (recIdx >= 0) row[recField.n] = recIdx;
+    }
+
+    const mkField = rowFields.filter((m) => m.n === 'laneMarkers')[0];
+    if (mkField && mkField.t === 'ArrayD' && mkField.e) {
+        const count = Math.min(9, parsedLanes.length + 1);
+        const markers = [];
+        for (let i = 0; i < count; i++) {
+            markers.push(pickEnumVal(mkField.e, (i === 0 || i === count - 1) ? 'SOLID' : 'DASHED'));
+        }
+        row.laneMarkers = markers;
+    }
+
+    base.rows = [row];
+    return base;
+}
+
+function buildLanePayload(endpoint, parsedLanes, uid) {
+    if (!endpoint || !endpoint.argSchema) return null;
+    if (endpoint.kind === 'setter') {
+        return buildLaneStruct(endpoint.argSchema, parsedLanes, uid);
+    }
+    const s = endpoint.argSchema;
+    if (s.t === 'Struct' && Array.isArray(s.e)) {
+        const hasRowsDirectly = s.e.some((m) => m.n === 'rows');
+        if (hasRowsDirectly) return buildLaneStruct(s, parsedLanes, uid);
+        const out = zeroValue(s);
+        for (let i = 0; i < s.e.length; i++) {
+            const m = s.e[i];
+            if (m.t === 'Struct' && Array.isArray(m.e) && m.e.some((sub) => sub.n === 'rows')) {
+                out[m.n] = buildLaneStruct(m, parsedLanes, uid);
+                break;
+            }
+        }
+        return out;
+    }
+    return buildLaneStruct(s, parsedLanes, uid);
+}
+
+function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
+    const oemWanted = Boolean(ctrl && ctrl.active && ctrl.laneOutputMode === 'oem');
+    if (foreignActive) {
+        state.pendingKey = '';
+        state.pendingCount = 0;
+        if (state.injected) {
+            state.injected = false;
+            state.lastKey = '';
+        }
+        return { action: 'yield' };
+    }
+    const isAmap = Boolean(visionState && visionState.app === 'amap');
+    const vLane = visionState && visionState.lane ? visionState.lane : null;
+    const hasLanes = Boolean(vLane && vLane.active && Array.isArray(vLane.lanes) && vLane.lanes.length > 0);
+    const forceReassert = Boolean(opts && opts.forceReassert);
+
+    if (oemWanted && isAmap && hasLanes) {
+        const key = JSON.stringify(vLane.lanes);
+        if (state.injected && key === state.lastKey) {
+            state.pendingKey = '';
+            state.pendingCount = 0;
+            if (forceReassert) {
+                state.uid = (state.uid || 0) + 1;
+                return { action: 'send', lanes: vLane.lanes, uid: state.uid, reassert: true };
+            }
+            return { action: 'noop' };
+        }
+        // 2-frame stability guard: require 2 consecutive identical lane-set frames before pushing to SOME/IP
+        if (key !== state.pendingKey) {
+            state.pendingKey = key;
+            state.pendingCount = 1;
+            return { action: 'noop' };
+        }
+        state.pendingKey = '';
+        state.pendingCount = 0;
+        state.injected = true;
+        state.lastKey = key;
+        state.uid = (state.uid || 0) + 1;
+        return { action: 'send', lanes: vLane.lanes, uid: state.uid };
+    }
+    state.pendingKey = '';
+    state.pendingCount = 0;
+    if (state.injected) {
+        state.injected = false;
+        state.lastKey = '';
+        return { action: 'clear', uid: (state.uid || 0) + 1 };
+    }
+    return { action: 'noop' };
+}
+
+function writeStatusAtomic(shmDir, statusObj) {
+    try {
+        const p = path.join(shmDir, 'oem_lane_status.json');
+        const tmp = p + '.tmp';
+        fs.writeFileSync(tmp, JSON.stringify(statusObj) + '\n', 'utf8');
+        try { fs.chmodSync(tmp, 0o644); } catch (e) { /* ignore */ }
+        fs.renameSync(tmp, p);
+    } catch (e) { /* ignore */ }
+}
+
+function readJsonSafe(filePath, maxAgeMs) {
+    try {
+        const st = fs.statSync(filePath);
+        if (maxAgeMs && (Date.now() - st.mtimeMs > maxAgeMs)) return null;
+        return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    } catch (e) {
+        return null;
+    }
+}
+
+function connectSomeipProxy(someipMod, schema, instanceName) {
+    if (!someipMod || typeof someipMod.buildProxy !== 'function' || !schema) {
+        return Promise.reject(new Error('invalid_someip_mod'));
+    }
+    return Promise.resolve(someipMod.buildProxy(schema, String(instanceName || 'Main_Instance'))).then((proxy) => {
+        if (!proxy) throw new Error('empty_proxy');
+        if (typeof proxy.init === 'function') {
+            return Promise.resolve(proxy.init()).then(() => proxy);
+        }
+        return proxy;
+    });
+}
+
+function sendLanesToProxy(pmgProxy, endpoint, parsedLanes, uid) {
+    if (!pmgProxy || !endpoint) return Promise.resolve({ ok: false, error: 'not_ready' });
+    const payload = buildLanePayload(endpoint, parsedLanes, uid);
+    try {
+        if (endpoint.kind === 'setter') {
+            if (typeof pmgProxy.setValue === 'function') {
+                return Promise.resolve(pmgProxy.setValue(endpoint.name, payload, 2000))
+                    .then(() => ({ ok: true, error: '' }))
+                    .catch((e) => ({ ok: false, error: String((e && e.message) || e).slice(0, 120) }));
+            }
+            if (typeof pmgProxy.setField === 'function') {
+                return Promise.resolve(pmgProxy.setField(endpoint.name, payload, 2000))
+                    .then(() => ({ ok: true, error: '' }))
+                    .catch((e) => ({ ok: false, error: String((e && e.message) || e).slice(0, 120) }));
+            }
+        }
+        if (endpoint.kind === 'method' && typeof pmgProxy.callMethod === 'function') {
+            return Promise.resolve(pmgProxy.callMethod(endpoint.name, payload, 2000))
+                .then(() => ({ ok: true, error: '' }))
+                .catch((e) => ({ ok: false, error: String((e && e.message) || e).slice(0, 120) }));
+        }
+    } catch (e) {
+        return Promise.resolve({ ok: false, error: String((e && e.message) || e).slice(0, 120) });
+    }
+    return Promise.resolve({ ok: false, error: 'no_transport_fn' });
+}
+
+function runWorker(shmDir) {
+    const dir = shmDir || DEFAULT_SHM_DIR;
+    const state = { injected: false, lastKey: '', pendingKey: '', pendingCount: 0, uid: 100 };
+    let pmgProxy = null;
+    let endpoint = null;
+    let someipReady = false;
+    let initPending = false;
+    let oemConfirmed = false;
+    let foreignBmw = false;
+    let foreignLanes = false;
+    let needsReassert = false;
+    let lastSentUid = 0;
+    let lastSelfSendAt = 0;
+    let lastError = '';
+    let schemaHints = '';
+
+    function publishStatus(mode, laneCount) {
+        writeStatusAtomic(dir, {
+            active: Boolean(oemConfirmed && state.injected && someipReady && endpoint),
+            mode: mode || 'idle',
+            endpoint: endpoint ? (endpoint.kind + ':' + endpoint.name) : 'none',
+            laneCount: laneCount || 0,
+            lastError,
+            schemaHints,
+            ts: Date.now(),
+        });
+    }
+
+    let cachedPmgSchema = null;
+    let cachedGSchema = null;
+    let schemaLoaded = false;
+    let initRetryAt = 0;
+    let initBackoffMs = 2000;
+
+    function initSomeipIfNeeded() {
+        if (someipReady || initPending || lastError === 'unsupported_schema') return;
+        const now = Date.now();
+        if (now < initRetryAt) return;
+        try {
+            if (!schemaLoaded) {
+                const all = JSON.parse(fs.readFileSync(IFACES_PATH, 'utf8'));
+                cachedPmgSchema = buildInterfaceSchema(all, PMG_IFACE);
+                cachedGSchema = buildInterfaceSchema(all, GUIDANCE_IFACE);
+                schemaHints = summarizeLaneSchema(cachedPmgSchema);
+                schemaLoaded = true;
+            }
+            endpoint = findLaneEndpoint(cachedPmgSchema);
+            if (!endpoint) {
+                lastError = 'unsupported_schema';
+                publishStatus('unsupported', 0);
+                return;
+            }
+            const someipPaths = ['/usr/lib/someip.node', '/usr/lib/node_modules/someip.node', '/opt/oap/lib/someip.node'];
+            let someip = null;
+            for (let si = 0; si < someipPaths.length; si++) {
+                if (fs.existsSync(someipPaths[si])) {
+                    someip = require(someipPaths[si]);
+                    break;
+                }
+            }
+            if (!someip) someip = require('/usr/lib/someip.node');
+            const pmgInstKeys = cachedPmgSchema && cachedPmgSchema.instances && typeof cachedPmgSchema.instances === 'object'
+                ? Object.keys(cachedPmgSchema.instances) : [];
+            const pmgInst = pmgInstKeys.length ? pmgInstKeys[0] : 'Main_Instance';
+            initPending = true;
+            connectSomeipProxy(someip, cachedPmgSchema, pmgInst).then((p) => {
+                if (stopped) return null;
+                pmgProxy = p;
+                const onLaneEv = (v) => {
+                    const hasRows = Boolean(v && Array.isArray(v.rows) && v.rows.length > 0);
+                    const nowEv = Date.now();
+                    if (!hasRows) {
+                        foreignLanes = false;
+                        // CarPlay gateway periodically sends empty rows:[] for Amap; immediately flag re-assert!
+                        if (state.injected && oemConfirmed && !foreignBmw && (nowEv - lastSelfSendAt > 350)) {
+                            needsReassert = true;
+                        }
+                    } else {
+                        const rowUid = Number(v.rows[0] && v.rows[0].uid);
+                        if (nowEv - lastSelfSendAt > 1500 && (!state.injected || (isFinite(rowUid) && rowUid !== lastSentUid))) {
+                            foreignLanes = true;
+                        }
+                    }
+                };
+                try {
+                    if (typeof pmgProxy.subscribe === 'function') {
+                        pmgProxy.subscribe({ name: 'currentLaneGuiding', onReceive: onLaneEv });
+                    } else if (typeof pmgProxy.subscribeField === 'function') {
+                        pmgProxy.subscribeField('currentLaneGuiding', onLaneEv);
+                    }
+                } catch (e) { /* optional */ }
+                if (cachedGSchema) {
+                    const gInstKeys = cachedGSchema.instances && typeof cachedGSchema.instances === 'object'
+                        ? Object.keys(cachedGSchema.instances) : [];
+                    const gInst = gInstKeys.length ? gInstKeys[0] : 'Main_Instance';
+                    return connectSomeipProxy(someip, cachedGSchema, gInst).then((gp) => {
+                        if (stopped || !gp) return;
+                        const onGuideEv = (v) => {
+                            foreignBmw = (v === 'ACTIVE' || v === 'CALCULATING_ROUTE' || v === 2);
+                        };
+                        if (typeof gp.subscribe === 'function') {
+                            gp.subscribe({ name: 'guidanceState', onReceive: onGuideEv });
+                        } else if (typeof gp.subscribeField === 'function') {
+                            gp.subscribeField('guidanceState', onGuideEv);
+                        }
+                    }).catch(() => { /* optional */ });
+                }
+                return null;
+            }).then(() => {
+                initPending = false;
+                if (stopped) return;
+                someipReady = true;
+                lastError = '';
+                initBackoffMs = 2000;
+                initRetryAt = 0;
+                publishStatus('ready', 0);
+            }).catch((e) => {
+                initPending = false;
+                if (stopped) return;
+                pmgProxy = null;
+                someipReady = false;
+                lastError = String((e && e.message) || e).slice(0, 120);
+                initRetryAt = Date.now() + initBackoffMs;
+                initBackoffMs = Math.min(30000, Math.round(initBackoffMs * 2.5));
+                publishStatus('error', 0);
+            });
+        } catch (e) {
+            initPending = false;
+            lastError = String((e && e.message) || e).slice(0, 120);
+            initRetryAt = Date.now() + initBackoffMs;
+            initBackoffMs = Math.min(30000, Math.round(initBackoffMs * 2.5));
+            publishStatus('error', 0);
+        }
+    }
+
+    function sendLanes(lanes, uid) {
+        if (!someipReady || !pmgProxy || !endpoint) return Promise.resolve({ ok: false, error: 'not_ready' });
+        lastSelfSendAt = Date.now();
+        return sendLanesToProxy(pmgProxy, endpoint, lanes, uid);
+    }
+
+    let lastStatusWriteAt = 0;
+    let lastLaneCount = 0;
+    let sendSeq = 0;
+    let stopped = false;
+    let timer = null;
+    publishStatus('idle', 0);
+
+    function scheduleTick(ms) {
+        if (stopped) return;
+        timer = setTimeout(pollOnce, ms);
+    }
+
+    function pollOnce() {
+        timer = null;
+        if (stopped) return;
+        const ctrl = readJsonSafe(path.join(dir, 'control.json'), 15000);
+        if (!ctrl || !ctrl.active || ctrl.laneOutputMode !== 'oem') {
+            shutdown();
+            return;
+        }
+        initSomeipIfNeeded();
+        if (!someipReady || !endpoint) {
+            scheduleTick(500);
+            return;
+        }
+        const vst = readJsonSafe(path.join(dir, 'state.json'), 10000);
+        const foreign = foreignBmw || foreignLanes;
+        const now = Date.now();
+        const keepAliveDue = Boolean(state.injected && oemConfirmed && !foreign && (now - lastSelfSendAt >= 1500));
+        const dec = decideLaneAction(state, ctrl, vst, foreign, { forceReassert: Boolean(needsReassert || keepAliveDue) });
+        if (dec.action === 'send') {
+            needsReassert = false;
+            lastSentUid = dec.uid;
+            const seq = ++sendSeq;
+            const laneCount = dec.lanes.length;
+            // Only publish active=true AFTER SOME/IP write actually succeeds so HUD never goes blank!
+            sendLanes(dec.lanes, dec.uid).then((res) => {
+                if (stopped || seq !== sendSeq) return;
+                if (res && res.ok) {
+                    oemConfirmed = true;
+                    lastError = '';
+                    lastLaneCount = laneCount;
+                    publishStatus('active', lastLaneCount);
+                } else {
+                    oemConfirmed = false;
+                    state.injected = false;
+                    state.lastKey = '';
+                    lastLaneCount = 0;
+                    lastError = (res && res.error) ? res.error : 'write_failed';
+                    publishStatus('error', 0);
+                }
+                lastStatusWriteAt = Date.now();
+            });
+        } else if (dec.action === 'clear') {
+            sendSeq++;
+            oemConfirmed = false;
+            sendLanes([], dec.uid);
+            lastLaneCount = 0;
+            publishStatus('idle', 0);
+            lastStatusWriteAt = now;
+        } else if (dec.action === 'yield') {
+            sendSeq++;
+            oemConfirmed = false;
+            publishStatus('yielded', 0);
+            lastStatusWriteAt = now;
+        } else if (oemConfirmed && state.injected && (now - lastStatusWriteAt >= 3000)) {
+            publishStatus('active', lastLaneCount);
+            lastStatusWriteAt = now;
+        }
+        scheduleTick(300);
+    }
+    scheduleTick(100);
+
+    function shutdown() {
+        if (stopped) return;
+        stopped = true;
+        if (timer) { clearTimeout(timer); timer = null; }
+        oemConfirmed = false;
+        let clearPromise = Promise.resolve();
+        if (state.injected) {
+            state.injected = false;
+            clearPromise = sendLanes([], ++state.uid);
+        }
+        publishStatus('idle', 0);
+        const guard = setTimeout(() => { process.exit(0); }, 500);
+        if (guard && typeof guard.unref === 'function') guard.unref();
+        clearPromise.then(() => { clearTimeout(guard); process.exit(0); }, () => { clearTimeout(guard); process.exit(0); });
+    }
+    process.on('SIGTERM', shutdown);
+    process.on('SIGINT', shutdown);
+}
+
+// Zero-polling dormant supervisor: uses kernel fs.watch (0 timers, 0 SOME/IP connections when idle/parked)
+// and spawns the SOME/IP worker child ONLY when control.json explicitly activates laneOutputMode="oem".
+function runService(shmDir) {
+    const dir = shmDir || DEFAULT_SHM_DIR;
+    try { if (!fs.existsSync(dir)) fs.mkdirSync(dir); } catch (e) { /* ignore */ }
+    let worker = null;
+    let watcher = null;
+    let stopped = false;
+    let checkScheduled = false;
+
+    writeStatusAtomic(dir, { active: false, mode: 'idle', endpoint: 'none', laneCount: 0, lastError: '', ts: Date.now() });
+
+    function stopWorker() {
+        if (!worker) return;
+        const w = worker;
+        worker = null;
+        try { w.kill('SIGTERM'); } catch (e) { /* ignore */ }
+    }
+
+    function reconcile() {
+        checkScheduled = false;
+        if (stopped) return;
+        const ctrl = readJsonSafe(path.join(dir, 'control.json'), 15000);
+        const wantWorker = Boolean(ctrl && ctrl.active && ctrl.laneOutputMode === 'oem');
+        if (wantWorker && !worker) {
+            try {
+                const child = childProcess.fork(__filename, ['--worker', dir], { stdio: 'ignore' });
+                worker = child;
+                child.on('exit', () => {
+                    if (worker === child) worker = null;
+                });
+            } catch (e) {
+                worker = null;
+            }
+        } else if (!wantWorker && worker) {
+            stopWorker();
+        }
+    }
+
+    function scheduleReconcile() {
+        if (stopped || checkScheduled) return;
+        checkScheduled = true;
+        setTimeout(reconcile, 60);
+    }
+
+    reconcile();
+    try {
+        watcher = fs.watch(dir, (evt, fname) => {
+            if (!fname || String(fname).indexOf('control.json') === 0) {
+                scheduleReconcile();
+            }
+        });
+        watcher.on('error', () => { /* ignore transient shm errors */ });
+    } catch (e) {
+        // Fallback only if fs.watch unsupported
+        const fb = setInterval(reconcile, 5000);
+        if (fb && typeof fb.unref === 'function') fb.unref();
+    }
+
+    function shutdown() {
+        if (stopped) return;
+        stopped = true;
+        if (watcher) { try { watcher.close(); } catch (e) { /* ignore */ } watcher = null; }
+        stopWorker();
+        writeStatusAtomic(dir, { active: false, mode: 'stopped', endpoint: 'none', laneCount: 0, lastError: '', ts: Date.now() });
+        setTimeout(() => { process.exit(0); }, 150);
+    }
+    process.on('SIGTERM', shutdown);
+    process.on('SIGINT', shutdown);
+}
+
+if (require.main === module) {
+    if (process.argv[2] === '--worker') {
+        runWorker(process.argv[3] || DEFAULT_SHM_DIR);
+    } else {
+        runService(process.argv[2] || DEFAULT_SHM_DIR);
+    }
+}
+
+module.exports = {
+    buildInterfaceSchema,
+    zeroValue,
+    findLaneEndpoint,
+    summarizeLaneSchema,
+    buildLanePayload,
+    decideLaneAction,
+    connectSomeipProxy,
+    sendLanesToProxy,
+};

@@ -1,0 +1,29 @@
+BMW-iD7-CarPlay-Cards-Pro
+Copyright (C) 2026 Benn
+
+This project is free and open-source software licensed under the
+GNU General Public License v3.0 (GPL-3.0-or-later). See LICENSE for details.
+
+========================================================================
+ATTRIBUTION & REDISTRIBUTION NOTICE
+========================================================================
+- Original Author (Enhanced Edition): Benn
+- Repository: https://github.com/EMUHUME/BMW-iD7-CarPlay-Cards-Pro
+- Any redistribution, fork, derivative work, AI-assisted packaging, or
+  commercial distribution MUST:
+  1. Preserve this NOTICE file and all source file copyright headers;
+  2. Clearly credit the original author "Benn" and link back to the
+     repository above;
+  3. Release modified source code under the same GPL-3.0 license.
+
+========================================================================
+UPSTREAM ACKNOWLEDGMENTS
+========================================================================
+This project builds upon the BMW iDrive 7 cluster-render & CarPlay
+dashboard ecosystem pioneered by the open-source community, including:
+- robertnisipeanu/idrive-apps (cluster-render / waze-on-cluster ecosystem)
+- cauliflowermossgrape/idrive7-apps (iDrive 7 dashboard card foundation)
+
+Upstream base binaries (cluster-render / waze-on-cluster) are NOT bundled
+in this repository. Users should install them from their respective
+upstream repositories.

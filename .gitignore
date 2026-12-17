@@ -1,0 +1,9 @@
+.DS_Store
+*.bak
+*.tmp
+id_rsa
+*.key
+*.pem
+backups/
+node_modules/
+dist/

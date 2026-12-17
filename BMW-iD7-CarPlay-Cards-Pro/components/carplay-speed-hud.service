@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Project: BMW-iD7-CarPlay-Cards-Pro | Author: Benn
+[Unit]
+Description=CarPlay speed HUD overlay
+RequiresMountsFor=/var/opt
+After=cluster-render.socket waze-on-cluster.service mgu-deploy-safe-mode.service
+Wants=cluster-render.socket
+BindsTo=waze-on-cluster.service
+ConditionPathExists=|!/var/opt/mgu-deploy/safe-mode
+ConditionPathExists=|/run/mgu-deploy/safe-mode-lifted
+ConditionPathExists=|!/var/opt/mgu-deploy/current/safe_mode.sh
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=hmi_5000
+Group=hmi_5000
+SupplementaryGroups=tm_oap_app
+ExecStart=/usr/bin/node /var/opt/carplay-speed-hud/speed_hud.js
+Restart=always
+RestartSec=5
+TimeoutStopSec=5s
+LimitCORE=1
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

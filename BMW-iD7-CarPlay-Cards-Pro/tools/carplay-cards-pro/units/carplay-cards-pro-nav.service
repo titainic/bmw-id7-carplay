@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Project: BMW-iD7-CarPlay-Cards-Pro | Author: Benn
+[Unit]
+Description=CarPlay Cards Pro instrument navigation cards
+RequiresMountsFor=/var/opt
+After=cluster-render.socket waze-on-cluster.service mgu-deploy-safe-mode.service
+Wants=cluster-render.socket
+BindsTo=waze-on-cluster.service
+ConditionPathExists=|!/var/opt/mgu-deploy/safe-mode
+ConditionPathExists=|/run/mgu-deploy/safe-mode-lifted
+ConditionPathExists=|!/var/opt/mgu-deploy/current/safe_mode.sh
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+Nice=10
+User=hmi_5000
+Group=hmi_5000
+SupplementaryGroups=tm_oap_app
+RuntimeDirectory=carplay-cards-pro
+RuntimeDirectoryMode=0700
+Environment=CARPLAY_DASHBOARD_RUNTIME_DIR=/run/carplay-cards-pro
+ExecStart=/usr/bin/node /var/opt/carplay-cards-pro/current/dashboard_cards.js --continuous
+Restart=always
+RestartSec=5s
+TimeoutStopSec=5s
+KillMode=mixed
+LimitCORE=1
+
+[Install]
+WantedBy=waze-on-cluster.service
