@@ -2,7 +2,7 @@
 
 基于以下两个 GPL-3.0 开源项目深度融合与实车调优（纯液晶仪表、无 HUD、简体中文）：
 
-- 上游底座：[Hyperionism/idrive7-cockpit-plus-test](https://github.com/Hyperionism/idrive7-cockpit-plus-test)（`v0.9.41` + `cockpit-fullview 1.2.8`）
+- 上游底座：[Hyperionism/idrive7-cockpit-plus-test](https://github.com/Hyperionism/idrive7-cockpit-plus-test)（`v0.9.42` 高德分屏车道与导航稳定性修复 + `cockpit-fullview 1.2.9`，保留稳定磁盘字库）
 - 上游卡片：[EMUHUME/BMW-iD7-CarPlay-Cards-Pro](https://github.com/EMUHUME/BMW-iD7-CarPlay-Cards-Pro)（`v1.4.0`）
 
 ## 核心特性
@@ -23,7 +23,7 @@
 
 ## 目录说明
 
-- `idrive7-cockpit-plus/`：融合版 Cockpit+ 源码（`0.9.42`）
+- `idrive7-cockpit-plus/`：融合版 Cockpit+ 源码（`0.9.43`）
 - `BMW-iD7-CarPlay-Cards-Pro/`：融合版导航贴图源码（`1.4.1`，已适配 iOS 26、自动路由 `panel`、禁用冲突测速服务）
 - `artifacts/`：已通过 Node 8.16.2 语法校验的 5 个 `mgu-deploy` 安装包
 - `deploy-20261217.sh`：ENET 一键预检、自动备份与部署脚本

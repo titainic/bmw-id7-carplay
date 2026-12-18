@@ -28,9 +28,9 @@ ssh "${SSH_OPTS[@]}" "root@$CAR_IP" 'mkdir -p /var/opt/mgu-staging-20261217'
 scp "${SCP_OPTS[@]}" \
   "$ART/cluster-render@2.9.12.tgz" \
   "$ART/waze-on-cluster@2.9.11.tgz" \
-  "$ART/cockpit-fullview@1.2.8.tgz" \
+  "$ART/cockpit-fullview@1.2.9.tgz" \
   "$ART/carplay-cards-pro@1.4.1.tgz" \
-  "$ART/id7_cockpit_plus@0.9.42.tgz" \
+  "$ART/id7_cockpit_plus@0.9.43.tgz" \
   "root@$CAR_IP:/var/opt/mgu-staging-20261217/"
 
 echo "=== 2. mgu-deploy 只读预检 ==="
@@ -38,9 +38,9 @@ ssh "${SSH_OPTS[@]}" "root@$CAR_IP" '
 /var/opt/mgu-deploy/mgu-deploy.sh check \
   --artifact /var/opt/mgu-staging-20261217/cluster-render@2.9.12.tgz \
   --artifact /var/opt/mgu-staging-20261217/waze-on-cluster@2.9.11.tgz \
-  --artifact /var/opt/mgu-staging-20261217/cockpit-fullview@1.2.8.tgz \
+  --artifact /var/opt/mgu-staging-20261217/cockpit-fullview@1.2.9.tgz \
   --artifact /var/opt/mgu-staging-20261217/carplay-cards-pro@1.4.1.tgz \
-  --artifact /var/opt/mgu-staging-20261217/id7_cockpit_plus@0.9.42.tgz
+  --artifact /var/opt/mgu-staging-20261217/id7_cockpit_plus@0.9.43.tgz
 '
 
 echo "=== 3. mgu-deploy 正式安装与配置同步 ==="
@@ -49,9 +49,9 @@ set -e
 /var/opt/mgu-deploy/mgu-deploy.sh install --yes \
   --artifact /var/opt/mgu-staging-20261217/cluster-render@2.9.12.tgz \
   --artifact /var/opt/mgu-staging-20261217/waze-on-cluster@2.9.11.tgz \
-  --artifact /var/opt/mgu-staging-20261217/cockpit-fullview@1.2.8.tgz \
+  --artifact /var/opt/mgu-staging-20261217/cockpit-fullview@1.2.9.tgz \
   --artifact /var/opt/mgu-staging-20261217/carplay-cards-pro@1.4.1.tgz \
-  --artifact /var/opt/mgu-staging-20261217/id7_cockpit_plus@0.9.42.tgz
+  --artifact /var/opt/mgu-staging-20261217/id7_cockpit_plus@0.9.43.tgz
 
 /usr/bin/node --check /var/opt/public/oap/oap_12222/source/javascript/overlay_renderer.js
 /usr/bin/node --check /var/opt/public/oap/oap_12222/source/javascript/media_tracker.js
