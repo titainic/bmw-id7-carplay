@@ -1926,9 +1926,17 @@ class OverlayRenderer {
         }
         // A phone can keep sending guidance while the vehicle has no map.
         // A live host can stand in for missing status, never for explicit idle.
-        const mapVisible = rawMapMode === 'fullview_dials'
+        const mapLive = rawMapMode === 'fullview_dials'
             ? fullviewMapLive
             : (wazeStatusPresent ? wazeOn : (!this._hadWazeStatus && (!this.cr || this.hostingState === 'live')));
+        // Cover brief missing status / host handovers only while driving.
+        // Explicit idle, power-off, mode changes and route end revoke the hold.
+        const drivingRoute = routeOn && t.speedKmh > 1 && !t.huPowerOff && !t.carLocked && !phoneCallYield;
+        if (!drivingRoute || (wazeStatusPresent && !wazeOn) || this._mapHoldMode !== rawMapMode) this._mapHoldUntil = 0;
+        this._mapHoldMode = rawMapMode;
+        if (drivingRoute && mapLive && wazeOn) this._mapHoldUntil = now + 2000;
+        const mapHeld = Boolean(!mapLive && drivingRoute && now < this._mapHoldUntil);
+        const mapVisible = !t.huPowerOff && !t.carLocked && (mapLive || mapHeld);
         const allowPanelNav = panelAllowed && mapVisible;
         const allowNativeMapNav = Boolean(mapVisible && !panelAllowed && wantCluster && isPureNativeMode && !phoneCallYield);
         const allowClusterNavCards = Boolean(allowPanelNav || allowNativeMapNav);
