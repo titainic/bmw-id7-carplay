@@ -26,6 +26,8 @@ Restart=always
 RestartSec=5s
 TimeoutStopSec=5s
 KillMode=mixed
+SuccessExitStatus=SIGTERM
+MemoryLimit=256M
 LimitCORE=1
 
 [Install]

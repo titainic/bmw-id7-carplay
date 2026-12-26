@@ -7,6 +7,7 @@
 // and sleeping with 0% CPU / 0 wakeups (Linux inotify) whenever dormant.
 
 #include "vision_core.h"
+#include "cover_decode.h"
 
 #include <cerrno>
 #include <csignal>
@@ -15,12 +16,15 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <grp.h>
 #include <poll.h>
 #include <spawn.h>
 #include <string>
 #include <sys/inotify.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -32,7 +36,7 @@ namespace {
 constexpr int64_t kDeadmanMs = 15000;
 constexpr int64_t kGrabChangingMs = 350;
 constexpr int64_t kGrabStaticMs = 700;
-constexpr int64_t kGrabNoCardMs = 1000;
+constexpr int64_t kGrabNoCardMs = 700;
 constexpr int64_t kGrabGoogleMs = 3000;
 constexpr int64_t kGrabTimeoutMs = 2500;
 
@@ -169,6 +173,8 @@ bool parseRoiObj(const std::string &s, const char *key, cockpit_vision::RoiPct *
 }
 
 struct ControlState {
+    unsigned screenSeq = 0;
+    bool screenProjected = false;
     unsigned laneEpoch = 0;
     bool active = false;
     bool needLane = true;
@@ -209,6 +215,13 @@ ControlState readControl(const std::string &shmDir, int64_t monoNowMs, ControlTr
         if (colon != std::string::npos)
             c.laneEpoch = (unsigned)std::strtoul(body.c_str() + colon + 1, nullptr, 10);
     }
+    const size_t screen = body.find("\"screenSeq\"");
+    if (screen != std::string::npos) {
+        const size_t colon = body.find(':', screen + 11);
+        if (colon != std::string::npos)
+            c.screenSeq = (unsigned)std::strtoul(body.c_str() + colon + 1, nullptr, 10);
+    }
+    c.screenProjected = jsonBool(body, "screenProjected", false);
     c.active = jsonBool(body, "active", false);
     c.needLane = jsonBool(body, "needLane", true);
     c.needJunction = jsonBool(body, "needJunction", true);
@@ -247,6 +260,10 @@ std::string serializeLanesJson(const std::vector<cockpit_vision::ParsedLane> &la
         if (i > 0) out += ",";
         out += "{\"hi\":";
         out += lanes[i].hi ? "true" : "false";
+        if (lanes[i].glyphW > 0) {
+            out += ",\"glyphX\":" + std::to_string(lanes[i].glyphX) +
+                   ",\"glyphW\":" + std::to_string(lanes[i].glyphW);
+        }
         out += ",\"follows\":[";
         for (size_t j = 0; j < lanes[i].follows.size(); j++) {
             if (j > 0) out += ",";
@@ -284,6 +301,8 @@ std::string serializeBoxJson(const cockpit_vision::RoiPct &b, bool valid) {
 }
 
 struct GrabDiag {
+    unsigned screenSeq = 0;
+    int captureMs = 0, failStreak = 0, backoffMs = 0, lockedSide = 0, oppositeHits = 0, returnMs = -1;
     std::string lastError;
     std::string pixelFormat;
     int exitCode = 0;
@@ -295,7 +314,7 @@ void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
                     const cockpit_vision::JunctionResult &junc,
                     const cockpit_vision::CardBox &card,
                     const GrabDiag &diag,
-                    int64_t previewTs, uint64_t framesRead, const char *sideName, unsigned laneEpoch = 0) {
+                    int64_t previewTs, uint64_t framesRead, const char *sideName, unsigned laneEpoch = 0, bool laneHeld = false) {
     const std::string appName = lane.appName.empty() ? "unknown" : lane.appName;
     const std::string lanesJson = lane.active ? serializeLanesJson(lane.lanes) : "[]";
     const std::string escErr = jsonEscape(diag.lastError);
@@ -303,12 +322,15 @@ void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
     const std::string detJson = std::string("{\"card\":") + serializeBoxJson(card.pct, card.valid) +
                                 ",\"junction\":" + serializeBoxJson(junc.box, junc.active) +
                                 ",\"lane\":" + serializeBoxJson(lane.box, lane.active) + "}";
-    char head[1536];
+    char head[2048];
     std::snprintf(
         head, sizeof(head),
         "{\"rev\":%llu,\"ts\":%lld,\"grabberAlive\":%s,\"frames\":%llu,\"side\":\"%s\",\"app\":\"%s\","
         "\"pixelFormat\":\"%s\",\"frameBytes\":%llu,\"exitCode\":%d,\"lastError\":\"%s\","
-        "\"laneEpoch\":%u,\"detected\":%s,"
+        "\"screenSeq\":%u,\"captureStats\":{\"captureMs\":%d,\"captureFailStreak\":%d,\"captureBackoffMs\":%d,"
+        "\"laneBgPct\":%d,\"laneDy\":%d,\"laneReject\":\"%s\",\"mediaPanel\":%d,\"junctionAspect\":%.3f,"
+        "\"lockedSide\":%d,\"oppSideStreak\":%d,\"screenReturnMs\":%d},"
+        "\"laneEpoch\":%u,\"laneHeld\":%s,\"detected\":%s,"
         "\"lane\":{\"active\":%s,\"w\":%u,\"h\":%u,\"hash\":\"%016llx\",\"roi\":\"%s\",\"lanes\":",
         (unsigned long long)rev,
         (long long)wallMs(),
@@ -320,7 +342,8 @@ void writeStateJson(const std::string &shmDir, uint64_t rev, bool grabberAlive,
         (unsigned long long)diag.frameBytes,
         diag.exitCode,
         escErr.c_str(),
-        laneEpoch, detJson.c_str(),
+        diag.screenSeq, diag.captureMs, diag.failStreak, diag.backoffMs, lane.backgroundPct, lane.searchOffset, lane.detail, int(junc.media), junc.aspect, diag.lockedSide, diag.oppositeHits, diag.returnMs,
+        laneEpoch, laneHeld ? "true" : "false", detJson.c_str(),
         lane.active ? "true" : "false",
         lane.img.w, lane.img.h,
         (unsigned long long)lane.img.hash,
@@ -531,6 +554,151 @@ bool captureSingleFrame(const std::string &shmDir, std::vector<uint8_t> *frameBu
     return true;
 }
 
+class CoverSocketServer {
+public:
+    explicit CoverSocketServer(const std::string &sockPath) : path_(sockPath) {
+        listenFd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (listenFd_ < 0) return;
+        struct sockaddr_un addr;
+        std::memset(&addr, 0, sizeof(addr));
+        if (path_.size() >= sizeof(addr.sun_path)) {
+            ::close(listenFd_);
+            listenFd_ = -1;
+            return;
+        }
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, path_.c_str(), sizeof(addr.sun_path) - 1);
+        ::unlink(path_.c_str());
+        if (::bind(listenFd_, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0 ||
+            ::listen(listenFd_, 8) != 0) {
+            ::close(listenFd_);
+            listenFd_ = -1;
+            return;
+        }
+        // Scope cover.sock to tm_oap_app (0660) when the group exists on MGU; keep 0666 fallback for dev hosts.
+        struct group *oapGrp = ::getgrnam("tm_oap_app");
+        if (oapGrp && ::chown(path_.c_str(), (uid_t)-1, oapGrp->gr_gid) == 0) {
+            ::chmod(path_.c_str(), 0660);
+        } else {
+            ::chmod(path_.c_str(), 0666);
+        }
+    }
+
+    ~CoverSocketServer() {
+        if (listenFd_ >= 0) {
+            ::close(listenFd_);
+            ::unlink(path_.c_str());
+        }
+    }
+
+    int fd() const { return listenFd_; }
+
+    // Accepts and services all queued cover decode requests (bounded per-connection timeout).
+    void servicePending() {
+        if (listenFd_ < 0) return;
+        for (int served = 0; served < 4 && !gStop; ++served) {
+            const int cfd = ::accept4(listenFd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (cfd < 0) break;
+            handleClient(cfd);
+            ::close(cfd);
+        }
+    }
+
+    // Waits up to timeoutMs while immediately servicing any incoming cover decode request.
+    void waitOrService(int64_t timeoutMs) {
+        if (listenFd_ < 0) {
+            if (timeoutMs > 0) ::usleep((useconds_t)(timeoutMs * 1000));
+            return;
+        }
+        const int64_t deadline = nowMs() + std::max<int64_t>(0, timeoutMs);
+        while (!gStop) {
+            const int64_t rem = deadline - nowMs();
+            if (rem <= 0) break;
+            struct pollfd pfd{listenFd_, POLLIN, 0};
+            const int pr = ::poll(&pfd, 1, (int)std::min<int64_t>(rem, 1000));
+            if (pr > 0 && (pfd.revents & POLLIN)) {
+                servicePending();
+            } else if (pr <= 0) {
+                break;
+            }
+        }
+    }
+
+private:
+    static bool readExact(int fd, uint8_t *dst, size_t len, int64_t deadlineMs) {
+        size_t got = 0;
+        while (got < len && !gStop) {
+            const int64_t rem = deadlineMs - nowMs();
+            if (rem <= 0) return false;
+            struct pollfd pfd{fd, POLLIN, 0};
+            const int pr = ::poll(&pfd, 1, (int)std::min<int64_t>(rem, 1000));
+            if (pr <= 0) {
+                if (pr < 0 && errno == EINTR) continue;
+                return false;
+            }
+            const ssize_t n = ::read(fd, dst + got, len - got);
+            if (n > 0) {
+                got += (size_t)n;
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        return got == len;
+    }
+
+    static bool writeAll(int fd, const uint8_t *src, size_t len, int64_t deadlineMs) {
+        size_t sent = 0;
+        while (sent < len && !gStop) {
+            const int64_t rem = deadlineMs - nowMs();
+            if (rem <= 0) return false;
+            struct pollfd pfd{fd, POLLOUT, 0};
+            const int pr = ::poll(&pfd, 1, (int)std::min<int64_t>(rem, 1000));
+            if (pr <= 0) {
+                if (pr < 0 && errno == EINTR) continue;
+                return false;
+            }
+            const ssize_t n = ::write(fd, src + sent, len - sent);
+            if (n > 0) {
+                sent += (size_t)n;
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        return sent == len;
+    }
+
+    static void handleClient(int cfd) {
+        const int64_t deadline = nowMs() + 1500;
+        uint8_t hdr[cockpit_cover::kCoverReqHeaderSize];
+        cockpit_cover::CoverResult res;
+        std::vector<uint8_t> resp;
+        if (!readExact(cfd, hdr, sizeof(hdr), deadline)) return;
+
+        uint16_t side = 0;
+        uint32_t dataLen = 0;
+        if (!cockpit_cover::parseCoverRequestHeader(hdr, sizeof(hdr), &side, &dataLen)) {
+            res.status = cockpit_cover::kCoverBadRequest;
+            cockpit_cover::encodeCoverResponse(res, &resp);
+            writeAll(cfd, resp.data(), resp.size(), deadline);
+            return;
+        }
+
+        std::vector<uint8_t> payload(dataLen);
+        if (!readExact(cfd, payload.data(), payload.size(), deadline)) return;
+        cockpit_cover::decodeCoverThumb(payload.data(), payload.size(), side, &res);
+        std::vector<uint8_t>().swap(payload);
+        cockpit_cover::encodeCoverResponse(res, &resp);
+        writeAll(cfd, resp.data(), resp.size(), deadline);
+    }
+
+    std::string path_;
+    int listenFd_ = -1;
+};
+
 class DormantWatcher {
 public:
     explicit DormantWatcher(const std::string &dir) {
@@ -543,18 +711,31 @@ public:
         if (inFd_ >= 0) ::close(inFd_);
     }
 
-    // Blocks with 0% CPU / 0 wakeups until control.json or another file in shmDir changes, or SIGTERM arrives.
-    void waitForChange() {
+    // Blocks with 0% CPU / 0 wakeups until control.json changes, a cover request arrives, or SIGTERM fires.
+    // Returns true if inotify fired (control state may have changed), false if only cover socket was serviced.
+    bool waitForChange(CoverSocketServer *coverServer) {
+        const int coverFd = coverServer ? coverServer->fd() : -1;
         if (inFd_ < 0 || wd_ < 0) {
-            ::usleep(2000000);
-            return;
+            if (coverServer) coverServer->waitOrService(2000);
+            else ::usleep(2000000);
+            return true;
         }
-        struct pollfd pfd{inFd_, POLLIN, 0};
-        const int pr = ::poll(&pfd, 1, -1);
-        if (pr > 0 && (pfd.revents & POLLIN)) {
+        struct pollfd pfds[2];
+        int nfds = 0;
+        pfds[nfds++] = {inFd_, POLLIN, 0};
+        if (coverFd >= 0) pfds[nfds++] = {coverFd, POLLIN, 0};
+        const int pr = ::poll(pfds, nfds, -1);
+        if (pr <= 0) return false;
+        bool fsChanged = false;
+        if (pfds[0].revents & POLLIN) {
             char buf[512];
             while (::read(inFd_, buf, sizeof(buf)) > 0) { /* drain events */ }
+            fsChanged = true;
         }
+        if (coverServer && nfds > 1 && (pfds[1].revents & POLLIN)) {
+            coverServer->servicePending();
+        }
+        return fsChanged;
     }
 
 private:
@@ -583,6 +764,7 @@ int main(int argc, char **argv) {
     cockpit_vision::VisionPipeline pipeline;
     ControlTracker ctrlTracker;
     DormantWatcher dormantWatcher(shmDir);
+    CoverSocketServer coverServer(shmDir + "/cover.sock");
 
     // On-demand frame buffer: allocated only while actively grabbing, freed (0 B) when dormant
     std::vector<uint8_t> frameBuf;
@@ -598,10 +780,14 @@ int main(int argc, char **argv) {
     unsigned lastLaneEpoch = 0;
     int staticStreak = 0;
     bool lastCardValid = false;
+    bool bridging = false;
+    int64_t laneDeadline = 0;
     bool lastLaneActive = false;
     bool lastJuncActive = false;
     bool wasActive = false;
     int64_t lastStateWriteMs = 0;
+    int64_t returnStart = 0, burstUntil = 0, slowUntil = 0;
+    int missingCards = 0;
     int64_t lastPreviewMs = 0;
     int64_t lastPreviewTs = 0;
     int64_t nextGrabAtMs = 0;
@@ -620,15 +806,38 @@ int main(int argc, char **argv) {
         const time_t prevConfig = cfgMtime;
         reloadConfigIfChanged(&cfg, &cfgMtime);
         const int request = ctrl.active ? (ctrl.needLane ? 1 : 0) | (ctrl.needJunction ? 2 : 0) : 0;
-        if (ctrl.laneEpoch != lastLaneEpoch) {
+        if (ctrl.screenSeq != diag.screenSeq) {
+            // Screen handoff invalidates geometry, not the navigation maneuver.
+            diag.screenSeq = ctrl.screenSeq;
             pipeline.reset();
+            cachedLane = cockpit_vision::LaneResult();
+            cachedJunc = cockpit_vision::JunctionResult();
+            lastFrameFp = lastLaneHash = lastJuncHash = 0;
+            lastCardValid = bridging = false;
+            nextGrabAtMs = lastStateWriteMs = laneDeadline = 0;
+            failStreak = missingCards = staticStreak = 0;
+            diag.returnMs = -1;
+            returnStart = ctrl.screenProjected ? now : 0;
+            burstUntil = returnStart ? now + 2000 : 0;
+            // Never depend on the next notification to resume capture.
+            slowUntil = ctrl.active && ctrl.screenSeq && !ctrl.screenProjected ? now + 2000 : 0;
+        }
+        if (ctrl.laneEpoch != lastLaneEpoch) {
+            pipeline.advanceTurn();
+            lastStateWriteMs = 0;
+            bridging = false;
+            laneDeadline = 0;
             lastLaneEpoch = ctrl.laneEpoch;
             lastFrameFp = 0;
             nextGrabAtMs = 0;
         }
         if (prevConfig != cfgMtime || lastRequest != request) {
             lastFrameFp = 0;
+            laneDeadline = 0;
+            bridging = false;
             lastRequest = request;
+            nextGrabAtMs = 0;
+            staticStreak = 0;
         }
 
         const bool wantGrab = ctrl.active || ctrl.calibrate;
@@ -655,15 +864,16 @@ int main(int argc, char **argv) {
                                cockpit_vision::CardBox(), diag, lastPreviewTs, framesRead, "unknown");
                 lastStateWriteMs = now;
             }
-            // Zero-polling kernel inotify sleep: 0 wakeups/hour, 0% CPU, never blocks MGU deep sleep!
-            dormantWatcher.waitForChange();
+            // Zero-polling kernel inotify + cover.sock sleep: 0 wakeups/hour, 0% CPU, never blocks MGU deep sleep!
+            dormantWatcher.waitForChange(&coverServer);
             continue;
         }
 
+        coverServer.servicePending();
         wasActive = true;
         if (now < nextGrabAtMs) {
             const int64_t waitMs = std::min<int64_t>(200, nextGrabAtMs - now);
-            ::usleep((useconds_t)(waitMs * 1000));
+            coverServer.waitOrService(waitMs);
             continue;
         }
 
@@ -673,12 +883,16 @@ int main(int argc, char **argv) {
         if (!captureSingleFrame(shmDir, &frameBuf, &frameW, &frameH, &pixFmt, &diag)) {
             lastFrameFp = 0;
             pipeline.reset();
-            failStreak++;
+            laneDeadline = 0;
+            diag.captureMs = int(nowMs() - now);
+            diag.failStreak = ++failStreak;
+            diag.lockedSide = diag.oppositeHits = 0;
             static const int64_t kBackoffsMs[4] = {3000, 10000, 30000, 60000};
             const int64_t delay = kBackoffsMs[std::min(3, failStreak - 1)];
-            nextGrabAtMs = nowMs() + delay;
+            diag.backoffMs = ctrl.active && ctrl.needLane && nowMs() < burstUntil && failStreak == 1 ? 200 : int(delay);
+            nextGrabAtMs = nowMs() + diag.backoffMs;
             writeStateJson(shmDir, ++rev, false, cockpit_vision::LaneResult(), cockpit_vision::JunctionResult(),
-                           cockpit_vision::CardBox(), diag, lastPreviewTs, framesRead, "unknown");
+                           cockpit_vision::CardBox(), diag, lastPreviewTs, framesRead, "unknown", ctrl.laneEpoch);
             lastStateWriteMs = nowMs();
             continue;
         }
@@ -687,13 +901,17 @@ int main(int argc, char **argv) {
         framesRead++;
         const int64_t afterGrab = nowMs();
 
+        diag.captureMs = int(afterGrab - now);
+        diag.failStreak = diag.backoffMs = 0;
         const uint64_t frameFp = computeRegionFingerprint(frameBuf.data(), frameW, frameH, pixFmt);
         const bool fpUnchanged = (framesRead > 1 && frameFp != 0 && frameFp == lastFrameFp);
         lastFrameFp = frameFp;
 
         bool stateDirty = false;
         // Static images still need a second sample to confirm a transition.
-        if (fpUnchanged && !pipeline.needsConfirmation()) {
+        if (fpUnchanged && lastCardValid && !pipeline.needsConfirmation() && !bridging &&
+            (cachedLane.active || !ctrl.needLane || staticStreak < 1)) {
+            if (cachedLane.active) laneDeadline = afterGrab + 1500;
             staticStreak++;
         } else {
             staticStreak = 0;
@@ -704,11 +922,30 @@ int main(int argc, char **argv) {
             pipeline.processFrame(frameBuf.data(), frameW, frameH, pixFmt,
                                   cfg, ctrl.active && ctrl.needLane, ctrl.active && ctrl.needJunction,
                                   &lane, &junc, &detectedSide, &card);
+            // During a layout transition the intermediate animation can be
+            // classified as unknown or Baidu. Never refresh a held row's TTL.
+            const bool wasBridging = bridging;
+            bridging = false;
+            if (lane.active && !pipeline.needsConfirmation()) {
+                laneDeadline = afterGrab + 1500;
+            } else if (!lane.active && !junc.media && cachedLane.active && ctrl.needLane &&
+                       afterGrab < laneDeadline && lane.appName != "google" &&
+                       (wasBridging || !card.valid || card.dashboard != cachedCard.dashboard ||
+                        pipeline.needsConfirmation() || lane.appName == "unknown")) {
+                bridging = true;
+                lane = cachedLane;
+            } else if (!lane.active) {
+                laneDeadline = 0;
+            }
             cachedLane = lane;
             cachedJunc = junc;
             cachedCard = card;
             cachedSide = detectedSide;
             lastCardValid = card.valid || lane.active || junc.active;
+            // On firmware without screen events, forget a stale side after
+            // sustained non-navigation frames. Keep opposite-side filtering in navigation.
+            if (lastCardValid || lane.appName != "unknown" || pipeline.needsConfirmation()) missingCards = 0;
+            else if (++missingCards == 3) pipeline.reset();
 
             if (lane.active != lastLaneActive || (lane.active && lane.img.hash != lastLaneHash)) {
                 if (lane.active) {
@@ -732,12 +969,19 @@ int main(int argc, char **argv) {
             }
         }
 
-        const int64_t grabIntervalMs = (cachedLane.appName == "google")
+        const int64_t grabIntervalMs = (bridging || pipeline.needsConfirmation()) ? 150 : (cachedLane.appName == "google")
             ? kGrabGoogleMs
             : (!lastCardValid
                 ? kGrabNoCardMs
                 : (staticStreak >= 1 ? kGrabStaticMs : kGrabChangingMs));
-        nextGrabAtMs = afterGrab + grabIntervalMs;
+        diag.lockedSide = pipeline.lockedSide();
+        diag.oppositeHits = pipeline.oppositeHits();
+        if (returnStart && (cachedLane.active || afterGrab - returnStart > 15000)) {
+            if (cachedLane.active && afterGrab - returnStart <= 15000) diag.returnMs = int(afterGrab - returnStart);
+            returnStart = burstUntil = 0;
+        }
+        nextGrabAtMs = afterGrab + (ctrl.active && ctrl.needLane && afterGrab < burstUntil ? 150 :
+            (afterGrab < slowUntil && !lastCardValid ? 1000 : grabIntervalMs));
         const char *sideName = cachedSide == 2 ? "right" : (cachedSide == 1 ? "left" : "unknown");
 
         const int64_t previewIntervalMs = ctrl.calibrate ? 1000 : 4000;
@@ -753,7 +997,7 @@ int main(int argc, char **argv) {
 
         // Write immediately on change, or heartbeat every 3s while active
         if (stateDirty || cachedLane.active || (afterGrab - lastStateWriteMs >= 3000)) {
-            writeStateJson(shmDir, ++rev, true, cachedLane, cachedJunc, cachedCard, diag, lastPreviewTs, framesRead, sideName, ctrl.laneEpoch);
+            writeStateJson(shmDir, ++rev, true, cachedLane, cachedJunc, cachedCard, diag, lastPreviewTs, framesRead, sideName, ctrl.laneEpoch, bridging);
             lastStateWriteMs = afterGrab;
         }
     }

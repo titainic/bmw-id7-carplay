@@ -135,7 +135,10 @@ RectPx roiToPx(const RoiPct &roi, uint32_t fw, uint32_t fh) {
 }
 
 void bilinearScaleRgba(const uint8_t *src, int sw, int sh,
-                       int dw, int dh, std::vector<uint8_t> *dst) {
+                       int dw, int dh, std::vector<uint8_t> *dst,
+                       size_t stride = 0, int channels = 4, bool bgra = false) {
+    const bool opaque = stride != 0;
+    if (!stride) stride = size_t(sw) * 4;
     dst->assign((size_t)dw * (size_t)dh * 4, 0);
     if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
     const float sxScale = (float)sw / (float)dw;
@@ -150,16 +153,18 @@ void bilinearScaleRgba(const uint8_t *src, int sw, int sh,
             const int x0 = std::max(0, std::min(sw - 1, (int)std::floor(fx)));
             const int x1 = std::min(sw - 1, x0 + 1);
             const float wx = std::max(0.0f, std::min(1.0f, fx - (float)x0));
-            const size_t o00 = ((size_t)y0 * sw + x0) * 4;
-            const size_t o10 = ((size_t)y0 * sw + x1) * 4;
-            const size_t o01 = ((size_t)y1 * sw + x0) * 4;
-            const size_t o11 = ((size_t)y1 * sw + x1) * 4;
+            const size_t o00 = y0*stride + x0*channels;
+            const size_t o10 = y0*stride + x1*channels;
+            const size_t o01 = y1*stride + x0*channels;
+            const size_t o11 = y1*stride + x1*channels;
             const size_t od = ((size_t)dy * dw + dx) * 4;
-            for (int c = 0; c < 4; c++) {
+            if (opaque) (*dst)[od+3] = 255;
+            for (int k=0; k<(opaque ? 3 : 4); ++k) {
+                const int c = bgra ? 2-k : k;
                 const float top = src[o00 + c] * (1.0f - wx) + src[o10 + c] * wx;
                 const float bot = src[o01 + c] * (1.0f - wx) + src[o11 + c] * wx;
                 const int v = (int)std::lround(top * (1.0f - wy) + bot * wy);
-                (*dst)[od + c] = (uint8_t)std::max(0, std::min(255, v));
+                (*dst)[od + k] = (uint8_t)std::max(0, std::min(255, v));
             }
         }
     }
@@ -185,6 +190,25 @@ bool hasBlueMapBadge(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat
 // Preserve physical columns before removing labels and separators from the HUD.
 struct LaneColumns {
     std::vector<int> separators, arrows, labels;
+    struct Glyph { int x, w; };
+    std::vector<Glyph> glyphs;
+    std::vector<uint8_t> display;
+    // Keep the source strip out of direction classification and brightness
+    // voting. Only commit it when restore() validates every cell boundary.
+    void isolate(ImageRgba &image, int cropX, int cropW) {
+        if (glyphs.empty() || separators.size() < 2) return;
+        display = image.rgba; // bounded by the existing 264 x 64 cutout
+        for (auto &g : glyphs) {
+            int left = (g.x - cropX) * image.w / cropW;
+            int right = ((g.x + g.w - cropX) * image.w + cropW - 1) / cropW;
+            g.x = left;
+            g.w = right - left;
+            for (unsigned y = 0; y < image.h; ++y) {
+                auto start = image.rgba.begin() + (y * image.w + left) * 4;
+                std::fill(start, start + g.w * 4, 0);
+            }
+        }
+    }
     bool restore(std::vector<ParsedLane> &lanes) const {
         if (lanes.size() != arrows.size() || arrows.empty()) return false;
         for (size_t i = 0; i < lanes.size(); ++i) {
@@ -208,11 +232,18 @@ struct LaneColumns {
             const size_t startLabel = label;
             while (label < labels.size() && labels[label] < right) ++label;
             if (arrow == first) {
+                // Adjacent Amap "未划线" cells each carry their own left/right dashed dividers,
+                // leaving a narrow empty inter-box gap with no arrow and no label. Skip that gap.
+                if (label == startLabel && width < height * 0.45f) continue;
                 // Two adjacent dashed boundaries at one lane pitch are positive
                 // evidence for one lane, even if its contents have no arrow.
                 if (width < height * 0.45f || width > height * 1.32f) return false;
                 if (label > startLabel + 1) return false;
                 row.emplace_back(); // NONE, no highlighted or other directions
+                if (label != startLabel && !display.empty()) {
+                    row.back().glyphX = glyphs[startLabel].x;
+                    row.back().glyphW = glyphs[startLabel].w;
+                }
             } else if (label != startLabel || width < (arrow-first)*height*0.45f ||
                        width > (arrow-first)*height*1.55f) return false;
         }
@@ -227,7 +258,8 @@ struct LaneColumns {
 bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
                        const RoiPct &roi, ImageRgba *out, bool *isDarkCardOut, RoiPct *boxOut = nullptr,
                        const CardBox *refCard = nullptr, bool requireCardBgMatch = false, bool dashboard = false,
-                       LaneColumns *columns = nullptr) {
+                       LaneColumns *columns = nullptr, LaneResult *diag = nullptr,
+                       int dashPolarityOverride = 0, int *bgLumaOut = nullptr) {
     const RectPx r = roiToPx(roi, fw, fh);
     const int rw = r.w();
     const int rh = r.h();
@@ -265,10 +297,14 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     const uint8_t medG = (uint8_t)bg[bg.size() / 2];
     const uint8_t medB = (uint8_t)bb[bb.size() / 2];
     const int bgLuma = lumaOf(medR, medG, medB);
+    if (bgLumaOut) *bgLumaOut = bgLuma;
 
-    // Support Amap deep navy (<28), Baidu charcoal (<=58), and daylight light cards (>=176)
-    const bool isDarkCard = dashboard || bgLuma <= 62;
-    const bool isLightCard = !dashboard && bgLuma >= 176;
+    // Support Amap deep navy (<28), Baidu charcoal (<=58), daylight light cards (>=176),
+    // and both dark & daytime light CarPlay Dashboard split-screen cards.
+    const bool isLightCard = dashboard
+        ? ((dashPolarityOverride < 0) || (dashPolarityOverride == 0 && bgLuma >= 145))
+        : (bgLuma >= 176);
+    const bool isDarkCard = dashboard ? !isLightCard : (bgLuma <= 62);
     if (!isDarkCard && !isLightCard) return false;
     if (requireCardBgMatch && refCard && refCard->valid) {
         if (colorDistL1(medR, medG, medB, refCard->bgR, refCard->bgG, refCard->bgB) > 42) return false;
@@ -280,7 +316,12 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
         if (colorDistL1((uint8_t)br[i], (uint8_t)bg[i], (uint8_t)bb[i], medR, medG, medB) <= 38)
             perimMatch++;
     }
-    if ((float)perimMatch / (float)br.size() < 0.58f) return false;
+    if (diag) {
+        diag->backgroundPct = int(100 * perimMatch / br.size());
+        diag->detail = "perimeter";
+    }
+    if (!dashboard && (float)perimMatch / br.size() < 0.58f) return false;
+    if (diag) diag->detail = "card_edge";
 
     // 2. Top-down row median check: stop scanning if we cross >=4 consecutive rows outside card
     //    (prevents bleeding across card bottom seam into CarPlay media/lyric tiles!)
@@ -311,6 +352,68 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     if (validRows < 18) return false;
 
     // 3. Build foreground distance map with polarity-aware tolerance (preserving daylight gray arrows)
+    // A translucent Dashboard can have a different wallpaper tint at each end.
+    // Estimate the background luminance AND RGB in each column, ignoring narrow stems.
+    std::vector<int> local, localR, localG, localB;
+    if (dashboard) {
+        if (diag) diag->detail = "dashboard_texture";
+        struct ColSample { int l; uint8_t r, g, b; };
+        std::vector<ColSample> colSamples;
+        colSamples.reserve((size_t)(validRows / 3 + 2));
+        std::vector<int> refCol(rw), refR(rw), refG(rw), refB(rw);
+        local.resize(rw);
+        localR.resize(rw);
+        localG.resize(rw);
+        localB.resize(rw);
+        int noisy = 0;
+        for (int x = 0; x < rw; ++x) {
+            colSamples.clear();
+            for (int y = 0; y < validRows; y += 3) {
+                uint8_t a,b,c;
+                readRgb(frame,fw,fmt,r.x0+x,r.y0+y,a,b,c);
+                const int lv = lumaOf(a,b,c);
+                if (isLightCard ? (lv <= bgLuma + 45) : (lv >= bgLuma - 45))
+                    colSamples.push_back({lv, a, b, c});
+            }
+            if (colSamples.empty()) {
+                refCol[x] = bgLuma; refR[x] = medR; refG[x] = medG; refB[x] = medB;
+                continue;
+            }
+            std::sort(colSamples.begin(), colSamples.end(),
+                      [](const ColSample &p, const ColSample &q) { return p.l < q.l; });
+            if (isLightCard) {
+                const size_t idx = colSamples.size() * 5 / 6;
+                refCol[x] = colSamples[idx].l;
+                refR[x] = colSamples[idx].r;
+                refG[x] = colSamples[idx].g;
+                refB[x] = colSamples[idx].b;
+                if (refCol[x] - colSamples[colSamples.size() / 3].l > 32) ++noisy;
+            } else {
+                const size_t idx = colSamples.size() / 6;
+                refCol[x] = colSamples[idx].l;
+                refR[x] = colSamples[idx].r;
+                refG[x] = colSamples[idx].g;
+                refB[x] = colSamples[idx].b;
+                if (colSamples[colSamples.size() * 2 / 3].l - refCol[x] > 32) ++noisy;
+            }
+        }
+        if (noisy * 2 > rw) return false;
+        const int radius = std::max(5,rh*18/100);
+        for (int x = 0; x < rw; ++x) {
+            const int i0 = std::max(0, x - radius);
+            const int i1 = std::min(rw, x + radius + 1);
+            int best = i0;
+            for (int k = i0 + 1; k < i1; ++k) {
+                if (isLightCard ? (refCol[k] > refCol[best]) : (refCol[k] < refCol[best]))
+                    best = k;
+            }
+            local[x] = refCol[best];
+            localR[x] = refR[best];
+            localG[x] = refG[best];
+            localB[x] = refB[best];
+        }
+    }
+    if (diag) diag->detail = "foreground";
     const int nPix = rw * validRows;
     std::vector<uint8_t> bgMask((size_t)nPix, 0);
     std::vector<uint8_t> distMap((size_t)nPix, 0);
@@ -329,7 +432,10 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
             }
             // Dashboard glass takes its tint from the wallpaper. Ignore its
             // horizontal colour gradient but retain dim, non-recommended arrows.
-            if (dashboard) d = std::max(0, lumaOf(cR,cG,cB) - bgLuma) * 3;
+            if (dashboard) {
+                const int l = lumaOf(cR, cG, cB);
+                d = std::max(0, isLightCard ? (local[x] - l) : (l - local[x])) * 3;
+            }
             distMap[(size_t)y * rw + x] = (uint8_t)std::max(0, std::min(255, d));
         }
     }
@@ -470,73 +576,145 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
         }
     }
     if (sStart >= 0) fgSpans.push_back({minX + sStart, minX + fgW - 1});
+    if (diag) diag->detail = "arrow_shape";
     if (fgSpans.empty() || fgSpans.size() > 17) return false;
 
     if (columns) columns->height = fgH;
     std::vector<uint8_t> arrowCol(rw, 0);
-    int totalRuns = 0, validArrows = 0;
+    std::vector<int> trimY0((size_t)rw, 0);
+    std::vector<int> trimY1((size_t)rw, rh - 1);
+    int totalRuns = 0, validArrows = 0, anchors = 0, squareSpans = 0;
     int activeSpanRows = 0;
     const int minSpanH = std::max(8, (int)(fgH * 0.55f));
     for (size_t si = 0; si < fgSpans.size(); si++) {
+        const int spanW = fgSpans[si].x1 - fgSpans[si].x0 + 1;
+        // Gather per-row foreground counts so detached 1-2px specks or card-seam fragments
+        // cannot blow up span height, inflate band counts, or break stem continuity.
+        std::vector<int> rowCnt((size_t)(maxY - minY + 1), 0);
         int syMin = maxY + 1, syMax = -1;
         int bands = 0, inkRows = 0;
         for (int y = minY; y <= maxY; y++) {
             if (skipRow[(size_t)y]) continue;
+            int cnt = 0;
             for (int x = fgSpans[si].x0; x <= fgSpans[si].x1; x++) {
                 const size_t idx = (size_t)y * rw + x;
-                if (!bgMask[idx] && distMap[idx] > bgTol) {
-                    if (syMax < 0 || y > syMax + 1) ++bands;
-                    ++inkRows;
-                    if (y < syMin) syMin = y;
-                    if (y > syMax) syMax = y;
-                    break;
-                }
+                if (!bgMask[idx] && distMap[idx] > bgTol) ++cnt;
+            }
+            rowCnt[(size_t)(y - minY)] = cnt;
+            if (cnt > 0) {
+                if (syMax < 0 || y > syMax + 1) ++bands;
+                ++inkRows;
+                if (y < syMin) syMin = y;
+                if (y > syMax) syMax = y;
             }
         }
-        // A dashed separator or stacked 未划线 label has no continuous
-        // lower stem. Remove it from the HUD pixels as well as the classifier.
-        const int height = syMax - syMin + 1;
-        const int width = fgSpans[si].x1 - fgSpans[si].x0 + 1;
+        // Dashed dividers are position evidence, never arrow pixels.
+        int height = syMax - syMin + 1;
+        const int width = spanW;
         const int center = (fgSpans[si].x0 + fgSpans[si].x1) / 2;
         if (width <= std::max(3, fgH / 8) && height >= fgH * 0.65f &&
             bands >= 3 && inkRows >= height * 0.28f && inkRows <= height * 0.86f) {
             if (columns) columns->separators.push_back(center);
             continue;
         }
+        // If a span contains a dominant contiguous body (>= 55% of fgH, e.g. a real arrow
+        // with detached 1px noise or seam pixels above/below), trim outliers before scoring.
+        int bestB0 = -1, bestB1 = -1, curB0 = -1, curBlank = 0;
+        for (int y = syMin; y <= syMax; ++y) {
+            const bool active = rowCnt[(size_t)(y - minY)] >= 2;
+            if (active) {
+                if (curB0 < 0) curB0 = y;
+                curBlank = 0;
+            } else if (curB0 >= 0) {
+                ++curBlank;
+                if (curBlank >= 2) {
+                    const int b1 = y - curBlank;
+                    if (b1 - curB0 > bestB1 - bestB0) { bestB0 = curB0; bestB1 = b1; }
+                    curB0 = -1; curBlank = 0;
+                }
+            }
+        }
+        if (curB0 >= 0) {
+            const int b1 = syMax - curBlank;
+            if (b1 - curB0 > bestB1 - bestB0) { bestB0 = curB0; bestB1 = b1; }
+        }
+        if (bestB0 >= 0 && (bestB1 - bestB0 + 1) >= (int)(fgH * 0.55f)) {
+            syMin = bestB0;
+            syMax = bestB1;
+            height = syMax - syMin + 1;
+            bands = 1;
+            for (int x = fgSpans[si].x0; x <= fgSpans[si].x1; ++x) {
+                trimY0[(size_t)x] = bestB0;
+                trimY1[(size_t)x] = bestB1;
+            }
+        }
+        // Measure the longest continuous vertical stroke anywhere inside [syMin, syMax]
+        // (not strictly anchored at syMax, so a single bottom AA speck cannot break it).
         int longest = 0;
         for (int x = fgSpans[si].x0; x <= fgSpans[si].x1; ++x) {
-            int length = 0;
-            for (int y = syMax; y >= syMin; --y) {
+            int run = 0;
+            for (int y = syMin; y <= syMax; ++y) {
                 const size_t idx = (size_t)y * rw + x;
-                if (bgMask[idx] || distMap[idx] <= bgTol) break;
-                ++length;
+                if (!bgMask[idx] && distMap[idx] > bgTol) {
+                    ++run;
+                    if (run > longest) longest = run;
+                } else {
+                    run = 0;
+                }
             }
-            longest = std::max(longest, length);
         }
-        if (height < minSpanH || width < height * 0.20f || longest < height * 0.32f) {
-            if (columns && width >= 6 && height >= minSpanH) columns->labels.push_back(center);
+        if (height < minSpanH || width < height * 0.20f || longest < height * 0.32f ||
+            (bands >= 3 && width < height * 0.48f)) {
+            if (columns && width >= 6 && height >= minSpanH) {
+                columns->labels.push_back(center);
+                columns->glyphs.push_back({fgSpans[si].x0, width});
+            }
             continue;
         }
         std::fill(arrowCol.begin()+fgSpans[si].x0, arrowCol.begin()+fgSpans[si].x1+1, 1);
         if (columns) columns->arrows.push_back(center);
         ++validArrows;
+        // Road names can contain long vertical strokes. Require an arrow
+        // head over a narrow, single stem somewhere in the same row.
+        int stemRows = 0, headWidth = 0;
+        if (width >= height * 0.80f) ++squareSpans;
         for (int y = syMin; y <= syMax; y++) {
             if (skipRow[(size_t)y]) continue;
-            int runs = 0;
+            int runs = 0, inkWidth = 0;
             bool inRun = false;
             for (int x = fgSpans[si].x0; x <= fgSpans[si].x1; x++) {
                 const size_t idx = (size_t)y * rw + x;
                 const bool on = (!bgMask[idx] && distMap[idx] > bgTol);
+                if (on) ++inkWidth;
                 if (on && !inRun) { runs++; inRun = true; }
                 else if (!on) { inRun = false; }
             }
+            if (y >= syMax - height / 4 && runs == 1 && inkWidth <= height * 0.36f)
+                ++stemRows;
+            if (y <= syMin + height * 0.66f) headWidth = std::max(headWidth, inkWidth);
             if (runs > 0) {
                 totalRuns += runs;
                 activeSpanRows++;
             }
         }
+        if (stemRows >= height * 0.16f && headWidth >= height * 0.36f) ++anchors;
     }
     if (!validArrows || validArrows > 8) return false;
+    if (columns && columns->separators.empty()) {
+        // A compact turn card ends at its road-name baseline. CJK glyphs
+        // there are nearly square and shorter than a lane arrow. Use the
+        // card-relative offset so this also covers the shifted toolbar.
+        if (refCard && refCard->valid && !dashboard && validArrows >= 2 &&
+            squareSpans * 2 >= validArrows && fgH < fh * 0.075f &&
+            r.y0 + maxY < refCard->y0 + fh * 0.30f) return false;
+        if (!anchors && validArrows >= 2) return false;
+        if (validArrows >= 3 && squareSpans * 4 >= validArrows * 3 &&
+            anchors * 2 < validArrows) return false;
+    }
+    if (columns && columns->separators.size() >= 2) {
+        for (const auto &g : columns->glyphs)
+            std::fill(arrowCol.begin() + g.x, arrowCol.begin() + g.x + g.w, 1);
+    }
     // Isolated speed discs have a wide base, unlike a narrow lane stem.
     if (fgSpans.size() == 1 && fgW > fgH * 0.8f) {
         int base = 0;
@@ -556,7 +734,7 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
             const int sx = cx0 + x;
             const size_t sidx = (size_t)sy * rw + sx;
             const size_t didx = ((size_t)y * cw + x) * 4;
-            if (!arrowCol[sx] || bgMask[sidx] || distMap[sidx] <= bgTol) {
+            if (!arrowCol[sx] || sy < trimY0[(size_t)sx] || sy > trimY1[(size_t)sx] || bgMask[sidx] || distMap[sidx] <= bgTol) {
                 raw[didx + 3] = 0;
                 continue;
             }
@@ -567,11 +745,23 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
             int alpha = (d < bgTol + ramp) ? ((d - bgTol) * 255 / ramp) : 255;
             if (isLightCard) {
                 const int lum = lumaOf(cR, cG, cB);
-                if (lum < 140 && chromaOf(cR, cG, cB) < 40) {
-                    // Invert daylight dark/gray arrows to bright/dim white for transparent HUD legibility
-                    cR = (uint8_t)(255 - cR);
-                    cG = (uint8_t)(255 - cG);
-                    cB = (uint8_t)(255 - cB);
+                const int refBg = (dashboard && !local.empty()) ? local[(size_t)sx] : bgLuma;
+                const int bgR0 = (dashboard && !localR.empty()) ? localR[(size_t)sx] : medR;
+                const int bgG0 = (dashboard && !localG.empty()) ? localG[(size_t)sx] : medG;
+                const int bgB0 = (dashboard && !localB.empty()) ? localB[(size_t)sx] : medB;
+                const int dR = (int)cR - bgR0;
+                const int dG = (int)cG - bgG0;
+                const int dB = (int)cB - bgB0;
+                const int relChroma = std::max(dR, std::max(dG, dB)) - std::min(dR, std::min(dG, dB));
+                const bool neutralFg = (chromaOf(cR, cG, cB) < 40) || (relChroma < 40);
+                if (neutralFg && lum < refBg) {
+                    // Map foreground contrast proportionally against local background so wallpaper-tinted
+                    // glass cards (chroma >= 40), dim mid-tone cards, and AA edge pixels never leak raw
+                    // high luminance or trip cutout_guard.
+                    const int drop = refBg - lum;
+                    const int denom = std::max(96, refBg);
+                    const int v = std::max(0, std::min(255, (drop * 255) / denom));
+                    cR = cG = cB = (uint8_t)v;
                 }
             }
             raw[didx] = cR;
@@ -593,6 +783,7 @@ bool tryExtractLaneRoi(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     }
     out->w = (uint32_t)outW;
     out->h = (uint32_t)outH;
+    if (columns) columns->isolate(*out, cx0, cw);
     out->hash = fnv1a_64(out->rgba.data(), out->rgba.size());
     if (boxOut && fw > 0 && fh > 0) {
         boxOut->x = (float)(r.x0 + cx0) * 100.0f / (float)fw;
@@ -750,21 +941,11 @@ bool tryExtractJunctionRect(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixe
     }
     if (top < 0.32f || bottom < 0.32f || minSideBorder < 0.24f) return false;
 
-    std::vector<uint8_t> srcRgba((size_t)rw * (size_t)rh * 4);
-    for (int y = 0; y < rh; y++) {
-        for (int x = 0; x < rw; x++) {
-            uint8_t cR, cG, cB;
-            readRgb(frame, fw, fmt, r.x0 + x, r.y0 + y, cR, cG, cB);
-            const size_t o = ((size_t)y * rw + x) * 4;
-            srcRgba[o] = cR;
-            srcRgba[o + 1] = cG;
-            srcRgba[o + 2] = cB;
-            srcRgba[o + 3] = 255;
-        }
-    }
-    const int dstW = 320;
-    const int dstH = 280;
-    bilinearScaleRgba(srcRgba.data(), rw, rh, dstW, dstH, &out->rgba);
+    // Read the capture directly. Avoid a second full resolution RGBA crop.
+    const int dstW = 320, dstH = 280;
+    const int channels = fmt == PixelFormat::RGB24 ? 3 : 4;
+    const auto *first = frame + (size_t(r.y0)*fw+r.x0)*channels;
+    bilinearScaleRgba(first,rw,rh,dstW,dstH,&out->rgba,size_t(fw)*channels,channels,channels==4);
     out->w = (uint32_t)dstW;
     out->h = (uint32_t)dstH;
     out->hash = fnv1a_64(out->rgba.data(), out->rgba.size());
@@ -1017,15 +1198,61 @@ CardBox detectGuidanceCard(const uint8_t *frame, uint32_t fw, uint32_t fh, Pixel
         const int x = (int)(fw * (side == 1 ? 0.092f : 0.395f));
         if (!hasBlueMapBadge(frame,fw,fh,fmt,x,(int)(fh*0.754f),fw/50,fh/18)) continue;
         const int seam = (int)(fw * (side == 1 ? 0.618f : 0.382f));
-        int hits = 0, samples = 0;
+        int hits = 0, samples = 0, softHits = 0;
         for (int y = fh/10; y < (int)fh*9/10; y += 8) {
-            uint8_t a,b,c,d,e,f;
+            uint8_t a,b,c,d,e,f,mR,mG,mB;
             readRgb(frame,fw,fmt,seam-fw/100,y,a,b,c);
             readRgb(frame,fw,fmt,seam+fw/100,y,d,e,f);
-            if (colorDistL1(a,b,c,d,e,f) > 50) ++hits;
+            const int dWide = colorDistL1(a,b,c,d,e,f);
+            if (dWide > 50) ++hits;
+            readRgb(frame,fw,fmt,seam,y,mR,mG,mB);
+            uint8_t pR,pG,pB,qR,qG,qB;
+            const int offG = std::max(2, (int)(fw / 60));
+            readRgb(frame,fw,fmt,std::min((int)fw-1, seam+offG),y,pR,pG,pB);
+            readRgb(frame,fw,fmt,std::max(0, seam-offG),y,qR,qG,qB);
+            if (dWide >= 24 || colorDistL1(mR,mG,mB,pR,pG,pB) >= 18 || colorDistL1(mR,mG,mB,qR,qG,qB) >= 18) ++softHits;
             ++samples;
         }
-        if (hits * 4 < samples * 3) continue;
+        bool seamOk = (hits * 4 >= samples * 3);
+        if (!seamOk && softHits * 2 >= samples) {
+            // Dual-light Dashboard (daytime light map + daytime light card): confirm BOTH regions are bright
+            // AND the horizontal split gap between top guidance card and bottom media card is present.
+            auto regionMedLuma = [&](int rx0, int ry0, int rx1, int ry1) -> int {
+                std::vector<int> ls;
+                for (int y = ry0; y < ry1; y += 12)
+                    for (int x = rx0; x < rx1; x += 16) {
+                        uint8_t r,g,b; readRgb(frame,fw,fmt,x,y,r,g,b);
+                        ls.push_back(lumaOf(r,g,b));
+                    }
+                if (ls.empty()) return 0;
+                std::sort(ls.begin(), ls.end());
+                return ls[ls.size()/2];
+            };
+            const int mapLum = regionMedLuma(
+                (int)(fw * (side == 1 ? 0.22f : 0.56f)), (int)(fh * 0.25f),
+                (int)(fw * (side == 1 ? 0.52f : 0.86f)), (int)(fh * 0.65f));
+            const int cardX0 = (int)(fw * (side == 1 ? 0.64f : 0.04f));
+            const int cardX1 = (int)(fw * (side == 1 ? 0.96f : 0.36f));
+            const int cardLum = regionMedLuma(cardX0, (int)(fh * 0.12f), cardX1, (int)(fh * 0.44f));
+            if (mapLum >= 170 && cardLum >= 170) {
+                bool horizSeam = false;
+                const int hy0 = std::max(8, (int)(fh * 0.485f));
+                const int hy1 = std::min((int)fh - 8, (int)(fh * 0.525f));
+                for (int y = hy0; y <= hy1; y += 3) {
+                    int hHits = 0, hTot = 0;
+                    for (int x = cardX0 + 16; x < cardX1 - 16; x += 10) {
+                        uint8_t rA,gA,bA,rB,gB,bB;
+                        readRgb(frame,fw,fmt,x,y-6,rA,gA,bA);
+                        readRgb(frame,fw,fmt,x,y+6,rB,gB,bB);
+                        if (colorDistL1(rA,gA,bA,rB,gB,bB) >= 22) ++hHits;
+                        ++hTot;
+                    }
+                    if (hTot >= 12 && hHits * 5 >= hTot * 3) { horizSeam = true; break; }
+                }
+                seamOk = horizSeam;
+            }
+        }
+        if (!seamOk) continue;
         out.dashboard = out.valid = true;
         out.side = side;
         out.pct = RoiPct{side == 1 ? 62.5f : 0.5f,1.5f,37.0f,48.0f};
@@ -1291,18 +1518,22 @@ std::string detectNavApp(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFo
     const int spY = (int)((uint64_t)569 * fh / 720);
     const int badgeW = std::max(24, (int)((uint64_t)36 * fw / 1920));
     const int badgeH = std::max(24, (int)((uint64_t)34 * fh / 720));
-    if (hasBlueMapBadge(frame, fw, fh, fmt, fsX, fsY, 32, 34) ||
-        hasBlueMapBadge(frame, fw, fh, fmt, rhdX, rhdY, badgeW, badgeH) ||
-        hasBlueMapBadge(frame, fw, fh, fmt, spX, spY, 38, 36)) {
+    const bool allowLhdBadge = (!card || !card->valid || card->side == 1);
+    const bool allowRhdBadge = (!card || !card->valid || card->side == 2);
+    if ((allowLhdBadge && hasBlueMapBadge(frame, fw, fh, fmt, fsX, fsY, 32, 34)) ||
+        (allowRhdBadge && hasBlueMapBadge(frame, fw, fh, fmt, rhdX, rhdY, badgeW, badgeH)) ||
+        (allowLhdBadge && hasBlueMapBadge(frame, fw, fh, fmt, spX, spY, 38, 36))) {
         return "amap";
     }
-    const int rhdScanY1 = (int)((uint64_t)656 * fh / 720);
-    const int rhdScanY2 = (int)((uint64_t)663 * fh / 720);
-    for (int sx1920 = 84; sx1920 <= 180; sx1920 += 18) {
-        const int sx = (int)((uint64_t)sx1920 * fw / 1920);
-        if (hasBlueMapBadge(frame, fw, fh, fmt, sx, rhdScanY1, badgeW, badgeH) ||
-            hasBlueMapBadge(frame, fw, fh, fmt, sx, rhdScanY2, badgeW, badgeH)) {
-            return "amap";
+    if (allowRhdBadge) {
+        const int rhdScanY1 = (int)((uint64_t)656 * fh / 720);
+        const int rhdScanY2 = (int)((uint64_t)663 * fh / 720);
+        for (int sx1920 = 84; sx1920 <= 180; sx1920 += 18) {
+            const int sx = (int)((uint64_t)sx1920 * fw / 1920);
+            if (hasBlueMapBadge(frame, fw, fh, fmt, sx, rhdScanY1, badgeW, badgeH) ||
+                hasBlueMapBadge(frame, fw, fh, fmt, sx, rhdScanY2, badgeW, badgeH)) {
+                return "amap";
+            }
         }
     }
 
@@ -1316,8 +1547,14 @@ std::string detectNavApp(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFo
             readRgb(frame, fw, fmt, x, y, cR, cG, cB);
             const int mx = std::max(cR, std::max(cG, cB));
             const int ch = chromaOf(cR, cG, cB);
-            if (mx < 28 || (cB <= 60 && (int)cB >= (int)cR + 6 && (int)cB > (int)cG + 3)) amapDark++;
-            else if ((mx <= 58 && ch <= 14) || lumaOf(cR, cG, cB) >= 176) baiduNeutral++;
+            if ((cB <= 60 && (int)cB >= (int)cR + 6 && (int)cB > (int)cG + 3) ||
+                (mx < 28 && (int)cB >= (int)cR + 3 && (int)cB >= (int)cG + 2)) {
+                amapDark++;
+            } else if (mx >= 28 && ((mx <= 58 && ch <= 14) || lumaOf(cR, cG, cB) >= 176)) {
+                baiduNeutral++;
+            }
+            // Neutral very dark pixels (mx < 28 without blue bias) stay in `samples` as unknown,
+            // preventing Waze/Baidu pure-black cards from opening either amap or baidu paths.
             samples++;
         }
     }
@@ -1376,7 +1613,7 @@ static std::vector<ParsedLane> classifyLaneSpans(const ImageRgba &cutout, bool k
     int maxSpanH = 0;
     int globalMaxLum = 1;
     for (size_t i = 0; i < spans.size(); i++) {
-        int peak = 0;
+        int hist[256] = {};
         for (int y = 0; y < h; y++) {
             for (int x = spans[i].x0; x <= spans[i].x1; x++) {
                 const size_t o = ((size_t)y * w + x) * 4;
@@ -1385,14 +1622,56 @@ static std::vector<ParsedLane> classifyLaneSpans(const ImageRgba &cutout, bool k
                     if (y > spanYMax[i]) spanYMax[i] = y;
                 }
                 if (cutout.rgba[o + 3] < 100) continue;
+                // Unconfirmed high-chroma pixels must not vote as bright recommended luminance.
+                if (chromaOf(cutout.rgba[o], cutout.rgba[o + 1], cutout.rgba[o + 2]) >= 40) continue;
                 const int lum = lumaOf(cutout.rgba[o], cutout.rgba[o + 1], cutout.rgba[o + 2]);
-                if (lum > peak) peak = lum;
+                ++hist[lum];
             }
         }
+        // Ignore isolated compression highlights in both local and row references.
+        int peak = 255, remaining = 4;
+        while (peak && (remaining -= hist[peak]) > 0) --peak;
         spans[i].maxLum = peak;
         const int sh = (spanYMax[i] >= spanYMin[i]) ? (spanYMax[i] - spanYMin[i] + 1) : 0;
         if (sh > maxSpanH) maxSpanH = sh;
         if (peak > globalMaxLum) globalMaxLum = peak;
+    }
+
+    // For dim light cards where a washed-out active arrow maps slightly below 145 (120..144),
+    // allow bounded relative thresholding ONLY when the row shows clear bright-vs-dim separation.
+    float absLumFloor = 145.0f;
+    if (globalMaxLum >= 120 && globalMaxLum < 145) {
+        bool bimodal = false;
+        int validPeaks = 0, minPeak = 255;
+        for (size_t i = 0; i < spans.size(); ++i) {
+            const int sh = (spanYMax[i] >= spanYMin[i]) ? (spanYMax[i] - spanYMin[i] + 1) : 0;
+            if (maxSpanH >= 16 && sh < (int)(maxSpanH * 0.55f)) continue;
+            if (spans[i].maxLum >= 35) {
+                ++validPeaks;
+                if (spans[i].maxLum < minPeak) minPeak = spans[i].maxLum;
+            }
+        }
+        if (validPeaks >= 2 && minPeak * 10 <= globalMaxLum * 6) {
+            bimodal = true;
+        } else {
+            int coreTotal = 0, coreLow = 0;
+            const int lowCut = globalMaxLum * 6 / 10;
+            for (size_t i = 0; i < spans.size(); ++i) {
+                for (int y = spanYMin[i]; y <= spanYMax[i]; ++y) {
+                    for (int x = spans[i].x0; x <= spans[i].x1; ++x) {
+                        const size_t o = ((size_t)y * w + x) * 4;
+                        if (cutout.rgba[o + 3] < 200) continue;
+                        if (chromaOf(cutout.rgba[o], cutout.rgba[o + 1], cutout.rgba[o + 2]) >= 40) continue;
+                        const int lum = lumaOf(cutout.rgba[o], cutout.rgba[o + 1], cutout.rgba[o + 2]);
+                        if (lum < 40) continue;
+                        ++coreTotal;
+                        if (lum <= lowCut) ++coreLow;
+                    }
+                }
+            }
+            if (coreTotal >= 20 && coreLow * 5 >= coreTotal) bimodal = true;
+        }
+        if (bimodal) absLumFloor = std::max(108.0f, globalMaxLum * 0.75f);
     }
 
     // 3. Classify each lane glyph's geometry into BMW TurnDirection enum(s)
@@ -1423,32 +1702,76 @@ static std::vector<ParsedLane> classifyLaneSpans(const ImageRgba &cutout, bool k
             }
         }
         if (!stemCount || sw < sh * 0.22f) continue;
-        const float stem = (float)stemSum / stemCount;
+        float stem = (float)stemSum / stemCount;
+        // Prefer a continuous bottom stem when a second lobe biases the mean.
+        int best = 0, run = 0, bestEnd = x0, second = 0;
+        for (int x = x0; x <= x1; ++x) {
+            int hits = 0;
+            for (int y = yMax - sh / 4; y <= yMax; ++y) hits += ink(x,y);
+            if (hits >= sh * 0.21f) { ++run; continue; }
+            if (run > best) { second = best; best = run; bestEnd = x - 1; }
+            else second = std::max(second, run);
+            run = 0;
+        }
+        if (run > best) { second = best; best = run; bestEnd = x1; }
+        else second = std::max(second, run);
+        // Two comparable full-length stems are ambiguous (e.g. a text glyph).
+        if (second && second * 3 >= best * 2) continue;
+        if (best && (stem < bestEnd - best || stem > bestEnd + 1))
+            stem = bestEnd - (best - 1) * 0.5f;
         int stemRows = 0;
         for (int y = yMax - sh / 4; y <= yMax; ++y) {
             if (ink((int)std::lround(stem), y)) ++stemRows;
         }
         if (stemRows < sh * 0.20f) continue;
+        // Limit the influence of unusually tall labels in a neighbouring column.
+        const int normH = std::max(sh, std::min(sh * 4 / 3, (int)std::lround(maxSpanH * 0.92f)));
         const float arm = std::max(3.0f, sh * 0.32f);
+        int brightCount = 0, inkCount = 0, headCount = 0, wings = 0;
+        int gaps[2] = {}, solid[2] = {}, diagonal[2] = {}, highOuter[2] = {};
         int left = 0, right = 0, tip = 0, hiL = 0, hiC = 0, hiR = 0;
         int returnL = 0, returnR = 0, crownL = 0, crownR = 0;
+        bool legLowL = false, legLowR = false;
         for (int y = yMin; y <= yMax; ++y) {
-            const float ny = (float)(y - yMin) / sh;
+            const float ny = (float)(y - yMin) / normH;
+            int middle[2] = {}, outer[2] = {}, shoulder[2] = {};
             for (int x = x0; x <= x1; ++x) {
                 if (!ink(x,y)) continue;
+                ++inkCount;
                 const size_t o = ((size_t)y * w + x) * 4;
-                const bool bright = lumaOf(cutout.rgba[o], cutout.rgba[o+1], cutout.rgba[o+2]) >= globalMaxLum * 0.75f;
+                const int lum = lumaOf(cutout.rgba[o], cutout.rgba[o+1], cutout.rgba[o+2]);
+                const bool neutralPx = chromaOf(cutout.rgba[o], cutout.rgba[o+1], cutout.rgba[o+2]) < 40;
+                const bool bright = neutralPx && lum >= std::max(absLumFloor, globalMaxLum * 0.75f);
+                if (neutralPx && lum >= std::max(absLumFloor * 0.96f, globalMaxLum * 0.72f)) ++brightCount;
                 const float dx = x - stem;
                 if (ny < 0.08f && std::fabs(dx) <= sh * 0.10f) ++tip;
                 // Read the colour inside the arrowhead; a few antialiased
                 // pixels at the very tip alone may be too dim.
-                if (ny < 0.20f && std::fabs(dx) <= sh * 0.10f && bright) ++hiC;
+                const int side = dx > 0;
+                const float ax = std::fabs(dx) / normH;
+                if (ny < 0.20f && std::fabs(dx) <= sh * 0.10f) {
+                    ++headCount;
+                    if (bright) ++hiC;
+                }
+                if (ax > 0.13f && ax < 0.31f) ++middle[side];
+                if (ax >= 0.32f) ++outer[side];
+                if (ax > 0.10f && ax < 0.24f) ++shoulder[side];
+                if (ny < 0.13f && ax > 0.39f) ++highOuter[side];
+                if (ny > 0.28f && ny < 0.52f && ax > 0.12f && ax < 0.33f &&
+                    std::fabs(ax + ny - 0.55f) < 0.10f) ++diagonal[side];
                 if (ny < 0.75f && dx < -arm) { ++left; if (bright) ++hiL; }
                 if (ny < 0.75f && dx > arm) { ++right; if (bright) ++hiR; }
                 if (ny < 0.20f && dx < -arm) ++crownL;
                 if (ny < 0.20f && dx > arm) ++crownR;
-                if (ny > 0.51f && ny < 0.76f && dx < -arm) ++returnL;
-                if (ny > 0.51f && ny < 0.76f && dx > arm) ++returnR;
+                if (ny > 0.51f && ny < 0.76f && dx < -arm) { ++returnL; if (ny >= 0.68f) legLowL = true; }
+                if (ny > 0.51f && ny < 0.76f && dx > arm) { ++returnR; if (ny >= 0.68f) legLowR = true; }
+            }
+            if (ny < 0.30f && shoulder[0] && shoulder[1]) ++wings;
+            for (int side = 0; side < 2; ++side) {
+                if (ny >= 0.22f && ny <= 0.54f && outer[side] && middle[side] <= normH / 16)
+                    ++gaps[side];
+                if (ny < 0.50f && outer[side] && middle[side] >= normH * 0.14f)
+                    ++solid[side];
             }
         }
         const int minArm = std::max(5, sh * sh / 105);
@@ -1456,37 +1779,64 @@ static std::vector<ParsedLane> classifyLaneSpans(const ImageRgba &cutout, bool k
         const bool hasRight = right >= minArm;
         // A U-turn crown can cover the stem tip, but its outer leg
         // reaches both the top and lower half. A compound branch does not.
-        const bool uLeft = crownL >= minArm && returnL >= minArm;
-        const bool uRight = crownR >= minArm && returnR >= minArm;
-        const bool straight = !uLeft && !uRight && tip >= std::max(3, sh / 7);
+        const bool upTip = tip >= std::max(3, sh / 7);
+        const bool upHead = upTip && wings >= std::max(2, sh / 13);
+        auto hook = [&](int side, int crown, int back, bool legLow) {
+            return legLow && back >= minArm && gaps[side] >= std::max(2, normH / 9) &&
+                (crown >= minArm || (upHead && solid[side] >= 2));
+        };
+        const bool uLeft = hook(0, crownL, returnL, legLowL);
+        const bool uRight = hook(1, crownR, returnR, legLowR);
+        const bool straight = upTip && ((!uLeft && !uRight) || upHead);
+        // Reject flat-top T-shaped tags masquerading as pure STRAIGHT_ON arrows:
+        // a real upward arrow widens from a narrow pointed/rounded tip, whereas a T is widest at yMin.
+        if (straight && !hasLeft && !hasRight && sh >= 12 && sw >= 10) {
+            auto rowSpanWidth = [&](int y) -> int {
+                int lx = -1, rx = -1;
+                for (int x = x0; x <= x1; ++x) {
+                    if (ink(x, y)) { if (lx < 0) lx = x; rx = x; }
+                }
+                return lx >= 0 ? (rx - lx + 1) : 0;
+            };
+            const int topW = std::max(rowSpanWidth(yMin), rowSpanWidth(std::min(yMax, yMin + 1)));
+            int subBarMaxW = 0;
+            const int sy0 = yMin + std::max(2, sh * 22 / 100);
+            const int sy1 = std::min(yMax, yMin + std::max(3, sh * 38 / 100));
+            for (int y = sy0; y <= sy1; ++y) {
+                subBarMaxW = std::max(subBarMaxW, rowSpanWidth(y));
+            }
+            if (topW * 100 >= sw * 85 && subBarMaxW * 100 <= topW * 65) continue;
+        }
+        auto slight = [&](int side) {
+            return highOuter[side] >= minArm && diagonal[side] >= minArm &&
+                solid[side] <= normH / 5 && diagonal[side] > solid[side] * 6;
+        };
         ParsedLane pl;
-        pl.hi = spans[i].maxLum >= globalMaxLum * 0.72f;
         std::vector<std::string> dirs;
         if (straight) dirs.push_back("STRAIGHT_ON");
-        if (hasLeft) dirs.push_back(uLeft ? "UTURN_LEFT" : "LEFT");
-        if (hasRight) dirs.push_back(uRight ? "UTURN_RIGHT" : "RIGHT");
+        if (hasLeft) dirs.push_back(uLeft ? "UTURN_LEFT" : slight(0) ? "SLIGHT_LEFT" : "LEFT");
+        if (hasRight) dirs.push_back(uRight ? "UTURN_RIGHT" : slight(1) ? "SLIGHT_RIGHT" : "RIGHT");
         if (dirs.empty()) continue;
 
-        if (pl.hi) {
-            if (dirs.size() >= 2) {
-                // Separate bright recommended branch from dim non-recommended branch in compound lane
-                for (size_t d = 0; d < dirs.size(); d++) {
-                    const std::string &dn = dirs[d];
-                    const bool branchHi = (dn == "LEFT" && hiL >= 6 && hiL * 3 >= left) ||
-                                          (dn == "RIGHT" && hiR >= 6 && hiR * 3 >= right) ||
-                                          (dn == "STRAIGHT_ON" && hiC >= 3 && hiC * 3 >= tip);
-                    if (branchHi) pl.follows.push_back(dn);
-                    else pl.others.push_back(dn);
-                }
-                if (pl.follows.empty()) {
-                    // Do not mark every direction recommended on weak evidence.
-                    pl.hi = false;
-                }
-            } else {
-                pl.follows = dirs;
+        if (dirs.size() >= 2) {
+            // Evaluate compound branches independently before any whole-lane bright ratio gate,
+            // so a slim recommended side branch inside a 3-way lane is never dropped.
+            for (size_t d = 0; d < dirs.size(); d++) {
+                const std::string &dn = dirs[d];
+                const int minBright = std::max(4, normH * normH / 220);
+                const bool branchHi = dn == "STRAIGHT_ON"
+                    ? hiC >= std::max(3, minBright / 2) && hiC * 3 >= headCount
+                    : dn.find("LEFT") != std::string::npos
+                        ? hiL >= minBright && hiL * 3 >= left
+                        : hiR >= minBright && hiR * 3 >= right;
+                if (branchHi) pl.follows.push_back(dn);
+                else pl.others.push_back(dn);
             }
+            pl.hi = !pl.follows.empty();
         } else {
-            pl.others = dirs;
+            pl.hi = brightCount >= std::max(4, normH * normH / 150) && brightCount * 8 >= inkCount;
+            if (pl.hi) pl.follows = dirs;
+            else pl.others = dirs;
         }
         if (keepPositions) out.back() = pl;
         else out.push_back(pl);
@@ -1494,6 +1844,55 @@ static std::vector<ParsedLane> classifyLaneSpans(const ImageRgba &cutout, bool k
     }
     if (!recognized) out.clear();
     return out;
+}
+
+static bool isValidLaneCutoutImpl(const ImageRgba &cutout, const std::vector<ParsedLane> &lanes,
+                                  bool strictCardBottom, bool checkSpan) {
+    if (!cutout.w || !cutout.h || cutout.rgba.size() != (size_t)cutout.w * cutout.h * 4) return false;
+    bool hasRealArrow = false;
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        if (!lanes[i].follows.empty() || !lanes[i].others.empty()) { hasRealArrow = true; break; }
+    }
+    if (!hasRealArrow) return false;
+    const int w = (int)cutout.w;
+    const int h = (int)cutout.h;
+    const size_t total = (size_t)w * (size_t)h;
+    size_t op = 0, midChroma = 0, flatWhite = 0;
+    int minX = w, maxX = -1, denseCols = 0;
+    for (int x = 0; x < w; ++x) {
+        int colOp = 0;
+        for (int y = 0; y < h; ++y) {
+            const size_t o = ((size_t)y * (size_t)w + (size_t)x) * 4;
+            if (cutout.rgba[o + 3] < 64) continue;
+            const uint8_t cr = cutout.rgba[o], cg = cutout.rgba[o + 1], cb = cutout.rgba[o + 2];
+            const int ch = chromaOf(cr, cg, cb);
+            const int mn = std::min(cr, std::min(cg, cb));
+            ++op;
+            ++colOp;
+            if (ch >= 40) ++midChroma;
+            if (mn >= 235 && ch <= 20) ++flatWhite;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+        }
+        if (colOp * 100 >= h * 85) ++denseCols;
+    }
+    if (op < 16 || maxX < minX) return false;
+    // Reject colored POI / map polygon slices (real Amap arrows are neutral white/gray).
+    if (midChroma * 100 >= op * 35) return false;
+    // Reject giant opaque flat slabs / solid white map regions.
+    if (op * 100 > total * 72) return false;
+    if (op * 100 > total * 55 && flatWhite * 100 >= op * 55) return false;
+    if (denseCols * 100 > w * 40) return false;
+    const int spanW = maxX - minX + 1;
+    // Clipped one-sided POI artifacts leave the majority of the strip empty; wide multi-lane bars stay balanced.
+    if (checkSpan && strictCardBottom && w >= 64 && spanW * 100 < w * 55) return false;
+    if ((float)w > (float)h * 5.2f && ((checkSpan && spanW * 100 < w * 70) || midChroma * 100 >= op * 25)) return false;
+    return true;
+}
+
+bool isValidLaneCutout(const ImageRgba &cutout, const std::vector<ParsedLane> &lanes,
+                       bool strictCardBottom) {
+    return isValidLaneCutoutImpl(cutout, lanes, strictCardBottom, true);
 }
 
 std::vector<ParsedLane> classifyLaneArrows(const ImageRgba &cutout, bool /*isDarkCard*/) {
@@ -1522,13 +1921,38 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     auto adj = [&](const RoiPct &r) -> RoiPct { return rhd ? mirrorRoiX(r) : r; };
     bool isDark = true;
 
-    auto acceptLane = [&](const RoiPct &roi, const char *tag, bool matchCardBg = false) -> bool {
+    auto acceptLane = [&](const RoiPct &roi, const char *tag, bool matchCardBg = false,
+                          int dashPol = 0, int *bgLumaOut = nullptr) -> bool {
         if (roi.w < 6.0f || roi.h < 4.0f || roi.y >= 96.0f) return false;
+        const bool strictCardBottom = (std::string(tag) == "laneCardBottom" || std::string(tag) == "laneCardBottom_rhd");
         LaneColumns columns;
-        if (tryExtractLaneRoi(frame, fw, fh, fmt, roi, &out->img, &isDark, &out->box, card, matchCardBg, card && card->dashboard, &columns)) {
+        if (tryExtractLaneRoi(frame, fw, fh, fmt, roi, &out->img, &isDark, &out->box, card, matchCardBg, card && card->dashboard, &columns, card && card->dashboard ? out : nullptr, dashPol, bgLumaOut)) {
+            out->detail = "classify";
             out->lanes = classifyLaneSpans(out->img, true);
             if (out->lanes.empty()) return false;
+            const bool hasDisplay = !columns.display.empty();
+            if (!isValidLaneCutoutImpl(out->img, out->lanes, hasDisplay ? false : strictCardBottom, !hasDisplay)) {
+                out->detail = "cutout_guard";
+                out->lanes.clear();
+                return false;
+            }
+            if (!columns.display.empty()) {
+                ImageRgba displayImg;
+                displayImg.w = out->img.w;
+                displayImg.h = out->img.h;
+                displayImg.rgba = columns.display;
+                if (!isValidLaneCutout(displayImg, out->lanes, strictCardBottom)) {
+                    out->detail = "cutout_guard";
+                    out->lanes.clear();
+                    return false;
+                }
+            }
             if (!columns.restore(out->lanes)) out->lanes.clear();
+            else if (!columns.display.empty()) {
+                out->img.rgba.swap(columns.display);
+                out->img.hash = fnv1a_64(out->img.rgba.data(), out->img.rgba.size());
+            }
+            out->detail = "";
             out->active = true;
             out->roiName = tag;
             return true;
@@ -1540,8 +1964,35 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
         // Old web calibrations stored the previous default, above the lane strip.
         const RoiPct &r = cfg.laneDashboard;
         const bool legacy = r.x == 71 && r.y == 26 && r.w == 22 && r.h == 11;
-        return acceptLane(adj(legacy ? VisionConfig().laneDashboard : r),
-                          rhd ? "laneDashboard_rhd" : "laneDashboard");
+        RoiPct base = adj(legacy ? VisionConfig().laneDashboard : r);
+        const char *tag = rhd ? "laneDashboard_rhd" : "laneDashboard";
+        int baseBgLuma = -1;
+        if (acceptLane(base, tag, false, 0, &baseBgLuma)) return true;
+        // Stay inside the tile. Never widen the search into the lyrics row.
+        const auto reason = out->detail;
+        const int match = out->backgroundPct;
+        for (int offset : {-8,8,-16}) {
+            RoiPct probe = base;
+            probe.y += offset / 7.2f;
+            if (probe.y < 32 || probe.y + probe.h > 50) continue;
+            if (acceptLane(probe,tag)) {
+                if (!out->lanes.empty() && out->box.h >= 6.0f) {
+                    out->searchOffset = int(std::lround(offset*int(fh)/720.0));
+                    return true;
+                }
+                out->active = false;
+                out->roiName.clear();
+                out->lanes.clear();
+            }
+        }
+        // Bounded opposite-polarity retry ONLY for borderline translucent mid-tone cards (125..165).
+        if (baseBgLuma >= 125 && baseBgLuma <= 165) {
+            const int altPol = (baseBgLuma >= 145) ? 1 : -1;
+            if (acceptLane(base, tag, false, altPol)) return true;
+        }
+        out->detail = reason;
+        out->backgroundPct = match;
+        return false;
     }
 
     // 1. Dynamic anchor below detected 2D/3D junction diagram (handles normal AND UI-shifted bottom lane bars)
@@ -1611,6 +2062,43 @@ bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     return false;
 }
 
+// Test the opposite panel only for near-square candidates. Music playing
+// in the background, a square map or a lone horizontal line is insufficient.
+static bool playerPanel(const uint8_t *frame,int w,int h,PixelFormat fmt,int side) {
+    const int x0 = side==1 ? w/2 : w/7, x1 = side==1 ? w*6/7 : w/2;
+    const int gap = std::max(4,h/90), step = std::max(2,w/480);
+    auto lum = [&](int x,int y) {
+        uint8_t r,g,b;
+        readRgb(frame,w,fmt,x,y,r,g,b);
+        return lumaOf(r,g,b);
+    };
+    int peak = 0, bar = 0;
+    for (int y=h/4; y<h*4/5; y+=2) {
+        int run = 0;
+        for (int x=x0; x<x1; x+=step) {
+            const int mid = lum(x,y);
+            if (mid>lum(x,y-gap)+30 && mid>lum(x,y+gap)+30) run+=step;
+            else run=0;
+            if (run>peak) { peak=run; bar=y; }
+        }
+    }
+    if (peak<w/6) return false;
+    int hits=0;
+    for (int y=std::max(0,bar-h/4); y<std::min(h,bar+h/4); y+=2) {
+        if (std::abs(y-bar)<h/24) continue;
+        int n=0, len=0, prev=-w;
+        for (int x=x0; x<x1; x+=step) {
+            if (lum(x,y)>185) len+=step;
+            else {
+                if (len>=w/175 && len<=w/20 && x-prev>w/24) { ++n; prev=x; }
+                len=0;
+            }
+        }
+        if (n>=3 && n<=5 && ++hits>=3) return true;
+    }
+    return false;
+}
+
 bool extractJunction3d(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
                        const VisionConfig &cfg, JunctionResult *out, int precomputedSide,
                        const CardBox *cardPtr) {
@@ -1618,6 +2106,8 @@ bool extractJunction3d(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     out->roiName.clear();
     out->box = RoiPct();
     out->img = ImageRgba();
+    out->media = false;
+    out->aspect = 0;
     if (!frame || !cfg.junctionEnabled) return false;
 
     CardBox localCard;
@@ -1631,12 +2121,24 @@ bool extractJunction3d(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
     auto adj = [&](const RoiPct &r) -> RoiPct { return rhd ? mirrorRoiX(r) : r; };
 
     if (card && card->dashboard) return false;
+    auto accept = [&]() {
+        const auto &b = out->box;
+        out->aspect = b.w*fw/std::max(1.f,b.h*fh);
+        if (std::fabs(out->aspect-1.f)<0.16f && playerPanel(frame,fw,fh,fmt,side)) {
+            out->media = true;
+            out->active = false;
+            out->roiName.clear();
+            out->img = ImageRgba();
+            return false;
+        }
+        return true;
+    };
     // 1. Adaptive connected-band search inside dynamically anchored guidance card (handles night teal/cyan & shifted headers)
     if (card && card->valid) {
         if (findAdaptiveJunctionInCard(frame, fw, fh, fmt, *card, &out->img, &out->box)) {
             out->active = true;
             out->roiName = rhd ? "junctionAdaptive_rhd" : "junctionAdaptive";
-            return true;
+            return accept();
         }
     }
 
@@ -1645,12 +2147,12 @@ bool extractJunction3d(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForm
         if (tryExtractJunctionRoi(frame, fw, fh, fmt, adj(cfg.junction3d), rhd, &out->img, &out->box)) {
             out->active = true;
             out->roiName = rhd ? "junction3d_rhd" : "junction3d";
-            return true;
+            return accept();
         }
         if (tryExtractJunctionRoi(frame, fw, fh, fmt, adj(cfg.junction3dShifted), rhd, &out->img, &out->box)) {
             out->active = true;
             out->roiName = rhd ? "junction3dShifted_rhd" : "junction3dShifted";
-            return true;
+            return accept();
         }
     }
     return false;
@@ -1674,7 +2176,20 @@ void makePreviewRgb24(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForma
     }
 }
 
+// Retain card side and confirmed geometry across turns, never the old pixels.
+void VisionPipeline::advanceTurn() {
+    laneHitStreak_ = laneMissStreak_ = 0;
+    laneCommitted_ = false;
+    laneSignature_.clear();
+    lastLane_ = LaneResult();
+    freshJunction_ = juncCommitted_;
+    juncCommitted_ = false;
+    juncHitStreak_ = juncMissStreak_ = 0;
+    lastJunc_ = JunctionResult();
+}
+
 void VisionPipeline::reset() {
+    freshJunction_ = false;
     pendingSide_ = 0;
     dashboard_ = false;
     laneSignature_.clear();
@@ -1735,7 +2250,8 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
             card = tile;
     }
     if (card.dashboard != dashboard_) {
-        reset();
+        // Reacquire the card without invalidating a verified row or junction.
+        lockedSide_ = pendingSide_ = sideConfirmStreak_ = oppSideStreak_ = 0;
         dashboard_ = card.dashboard;
     }
     if (!card.valid) sideConfirmStreak_ = 0;
@@ -1780,6 +2296,7 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
     JunctionResult curJunc;
     if (allowJunc) {
         if (extractJunction3d(frame, fw, fh, fmt, cfg, &curJunc, side, card.valid ? &card : nullptr)) {
+            if (freshJunction_ && sameBox(curJunc.box, pendingJunction_)) juncHitStreak_ = 1;
             if (!sameBox(curJunc.box,pendingJunction_)) {
                 juncHitStreak_ = juncCommitted_ && sameMovedJunction(lastJunc_, curJunc) ? 1 : 0;
                 juncCommitted_ = false;
@@ -1794,7 +2311,7 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
         } else {
             juncMissStreak_++;
             juncHitStreak_ = 0;
-            if (juncMissStreak_ >= 2) {
+            if (curJunc.media || juncMissStreak_ >= 2) {
                 juncCommitted_ = false;
                 lastJunc_ = JunctionResult();
             }
@@ -1808,15 +2325,17 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
         }
     }
 
-    if (allowLane) {
-        LaneResult cur;
+    freshJunction_ = false;
+    LaneResult sample;
+    if (allowLane && !curJunc.media) {
+        LaneResult &cur = sample;
         const JunctionResult *jRef = curJunc.active ? &curJunc : (juncCommitted_ ? &lastJunc_ : nullptr);
         if (extractLaneCutout(frame, fw, fh, fmt, cfg, &cur, side, card.valid ? &card : nullptr, jRef)) {
             cur.appName = appName;
             auto rowKey = [](const LaneResult &result) {
                 std::string key;
                 for (const auto &lane : result.lanes) {
-                    key += '|';
+                    key += lane.glyphW ? '#' : '|';
                     for (const auto &d : lane.follows) key += "+" + d;
                     for (const auto &d : lane.others) key += "-" + d;
                 }
@@ -1825,8 +2344,7 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
             const std::string signature = rowKey(cur);
             if (!sameBox(cur.box,pendingLane_) || signature != laneSignature_) {
                 const bool shifted = laneCommitted_ && !signature.empty() &&
-                    signature == rowKey(lastLane_) && std::fabs(cur.box.x - lastLane_.box.x) < 2 &&
-                    std::fabs(cur.box.y - lastLane_.box.y) <= 22;
+                    signature == rowKey(lastLane_);
                 // A missing divider may make only the OEM row ambiguous.
                 // Bridge one sample at the same location, never a new turn
                 // or a sustained sequence of inconsistent detections.
@@ -1837,7 +2355,7 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
                 const bool restored = laneCommitted_ && laneHitStreak_ == 1 &&
                     sameBox(cur.box, lastLane_.box) && signature == rowKey(lastLane_);
                 laneHitStreak_ = (shifted || restored) ? 1 : 0;
-                laneCommitted_ = bridge;
+                laneCommitted_ = bridge || shifted || restored;
             }
             pendingLane_ = cur.box;
             laneSignature_ = signature;
@@ -1847,9 +2365,9 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
                 // Preserve the best full-height strip for the same maneuver.
                 // JPEG noise, distance changes and shorter fallback crops must
                 // not resize or rewrite the HUD texture on every capture.
-                if (laneCommitted_ && !signature.empty() && signature == rowKey(lastLane_) &&
-                    cur.img.h <= lastLane_.img.h + 2 &&
-                    std::abs(int(cur.img.w) - int(lastLane_.img.w)) < 8)
+                if (laneCommitted_ && !signature.empty() && signature.find('#') == std::string::npos &&
+                    signature == rowKey(lastLane_) &&
+                    lastLane_.img.h > 0)
                     cur.img = lastLane_.img;
                 laneCommitted_ = true;
                 lastLane_ = cur;
@@ -1865,7 +2383,7 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
     } else {
         laneHitStreak_ = 0;
         laneMissStreak_++;
-        if (!needLane || appName != "unknown" || laneMissStreak_ >= 2) {
+        if (curJunc.media || !needLane || appName != "unknown" || laneMissStreak_ >= 2) {
             laneCommitted_ = false;
             lastLane_ = LaneResult();
         }
@@ -1873,9 +2391,17 @@ void VisionPipeline::processFrame(const uint8_t *frame, uint32_t fw, uint32_t fh
 
     if (laneOut) {
         *laneOut = laneCommitted_ ? lastLane_ : LaneResult();
+        if (card.dashboard) {
+            laneOut->backgroundPct = sample.backgroundPct;
+            laneOut->searchOffset = sample.searchOffset;
+            laneOut->detail = sample.detail;
+        }
         if (laneOut->appName.empty() || laneOut->appName == "unknown") laneOut->appName = appName;
     }
-    if (juncOut) *juncOut = juncCommitted_ ? lastJunc_ : JunctionResult();
+    if (juncOut) {
+        *juncOut = juncCommitted_ ? lastJunc_ : JunctionResult();
+        juncOut->media = curJunc.media;
+    }
 }
 
 }  // namespace cockpit_vision

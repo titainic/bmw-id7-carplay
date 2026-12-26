@@ -1,4 +1,4 @@
-// BMW-iD7-CarPlay-Cards-Pro (v31) — Borderless Fullscreen Speed Overlay
+// BMW-iD7-CarPlay-Cards-Pro (v33) — Borderless Fullscreen Speed Overlay
 // Author:  Benn (https://github.com/EMUHUME/BMW-iD7-CarPlay-Cards-Pro)
 // Notice:  Free & Open Source under GPL-3.0. Attribution to Benn MUST be preserved in any redistribution or commercial use.
 'use strict';
@@ -245,6 +245,12 @@ cr.connect();
 
 // Change notifications are primary. Serial getter requests back up a quiet
 // notifier, including during startup or a provider restart.
+let stopped = false;
+let speedProxy = null;
+let connectTimer = null;
+let subTimer = null;
+let pollTimer = null;
+
 function initSpeed() {
     const cfg = JSON.parse(fs.readFileSync(DIR + '/de_bmw_infotainment_vehicle_Vehicle2.json', 'utf8'));
     const someip = require('/usr/lib/someip.node');
@@ -259,6 +265,8 @@ function initSpeed() {
     }
 
     async function connect() {
+        connectTimer = null;
+        if (stopped) return;
         let proxy;
         try {
             proxy = await nativeTick(function () { return someip.buildProxy(cfg, '1'); });
@@ -268,9 +276,16 @@ function initSpeed() {
             if (proxy && typeof proxy.shutdown === 'function') {
                 nativeTick(function () { return proxy.shutdown(); }).catch(function () {});
             }
-            setTimeout(connect, SPEED_RETRY_MS);
+            if (!stopped) connectTimer = setTimeout(connect, SPEED_RETRY_MS);
             return;
         }
+        if (stopped) {
+            if (proxy && typeof proxy.shutdown === 'function') {
+                try { proxy.shutdown(); } catch (_) {}
+            }
+            return;
+        }
+        speedProxy = proxy;
 
         console.log('SPEED_SOMEIP_READY');
         let eventRevision = 0;
@@ -278,9 +293,12 @@ function initSpeed() {
         let pollFailures = 0;
 
         async function subscribeSpeed() {
+            subTimer = null;
+            if (stopped) return;
             try {
                 await nativeTick(function () {
                     return proxy.subscribe({name: SPEED_FIELD, onReceive: function (value) {
+                        if (stopped) return;
                         const received = process.hrtime();
                         const kmh = speedValue(value);
                         if (kmh === null) return;
@@ -292,17 +310,16 @@ function initSpeed() {
                 console.log('SPEED_SUBSCRIBED');
             } catch (error) {
                 console.log('SPEED_SUBSCRIBE_RETRY ' + error);
-                setTimeout(subscribeSpeed, 2 * SPEED_RETRY_MS);
+                if (!stopped) subTimer = setTimeout(subscribeSpeed, 2 * SPEED_RETRY_MS);
             }
         }
 
-        let pollTimer = null;
         let pollInFlight = false;
         let pollPausedLogged = false;
 
         async function pollSpeed() {
             pollTimer = null;
-            if (pollInFlight) return;
+            if (stopped || pollInFlight) return;
             if (!shouldPollSpeed(readMapStatus())) {
                 if (!pollPausedLogged) {
                     pollPausedLogged = true;
@@ -337,9 +354,9 @@ function initSpeed() {
                 }
             } finally {
                 pollInFlight = false;
-                if (shouldPollSpeed(readMapStatus())) {
+                if (!stopped && shouldPollSpeed(readMapStatus())) {
                     pollTimer = setTimeout(pollSpeed, Math.max(0, Math.ceil(SPEED_POLL_MS - elapsedMs(started))));
-                } else if (!pollPausedLogged) {
+                } else if (!stopped && !pollPausedLogged) {
                     pollPausedLogged = true;
                     console.log('SPEED_POLL_PAUSED');
                 }
@@ -347,7 +364,7 @@ function initSpeed() {
         }
 
         wakeSpeedPoll = function () {
-            if (!pollInFlight && !pollTimer) pollSpeed();
+            if (!stopped && !pollInFlight && !pollTimer) pollSpeed();
         };
 
         subscribeSpeed();
@@ -359,12 +376,14 @@ function initSpeed() {
 
 initSpeed();
 
-// 主检测：fs.watch 监听 status.json 目录（零延迟）
+// 主检测：fs.watch 监听 status.json 目录（零延迟，设 persistent: false 避免阻塞退出）
 let watchReady = false;
+let statusWatcher = null;
 try {
-    fs.watch('/run/waze-on-cluster', function (event, filename) {
-        if (!filename || filename === 'status.json') syncVisibility();
+    statusWatcher = fs.watch('/run/waze-on-cluster', { persistent: false }, function (event, filename) {
+        if (!stopped && (!filename || filename === 'status.json')) syncVisibility();
     });
+    statusWatcher.on('error', function () {});
     watchReady = true;
     console.log('WATCH_READY');
 } catch (e) {
@@ -372,4 +391,23 @@ try {
 }
 
 // 周期性复查：fs.watch 正常时每秒复查一次数据超龄；fs.watch 不可用时回退 250ms 轮询（去掉重复双定时器）
-setInterval(syncVisibility, watchReady ? SPEED_REFRESH_CHECK_MS : 250);
+const refreshTimer = setInterval(syncVisibility, watchReady ? SPEED_REFRESH_CHECK_MS : 250);
+
+// V34：注册 SIGTERM/SIGINT 优雅退出——不在信号路径同步调用原生 someip.shutdown() 防阻塞/崩溃，
+// 且不调用 exitFallback.unref()，确保 200ms 内强制以退出码 0 退出，远低于 systemd 5s 超时
+function stop() {
+    if (stopped) return;
+    stopped = true;
+    stopFade();
+    clearInterval(refreshTimer);
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+    if (subTimer) { clearTimeout(subTimer); subTimer = null; }
+    if (statusWatcher) { try { statusWatcher.close(); } catch (_) {} statusWatcher = null; }
+    try { hideLayer(); } catch (_) {}
+    try { cr.close(); } catch (_) {}
+    console.log('SPEED_HUD_STOPPED');
+    setTimeout(function () { process.exit(0); }, 200);
+}
+process.on('SIGTERM', stop);
+process.on('SIGINT', stop);

@@ -22,6 +22,7 @@ class EfficiencyTracker {
         // CDS2 16-bit injection volume counter delta + auto-calibrator against DME L/h
         this.lastInjRaw = null;
         this.lastInjChangeT = 0;
+        this.lastInjPacketT = 0;
         this.injAccCounts = 0;
         this.injAccDtS = 0;
         this.injFlowUlPerSec = null;
@@ -40,15 +41,18 @@ class EfficiencyTracker {
         this.tripEvKwh = 0;
     }
 
-    _updateInjectionFlow(injRaw, nowMs, dmeFuelLh, rpm) {
+    _updateInjectionFlow(injRaw, nowMs, dmeFuelLh, rpm, injPacketMs) {
         if (typeof injRaw === 'number' && isFinite(injRaw) && injRaw >= 0 && injRaw < 65535) {
+            const sampleT = (typeof injPacketMs === 'number' && isFinite(injPacketMs) && injPacketMs > 0 && Math.abs(nowMs - injPacketMs) <= 5000)
+                ? injPacketMs : nowMs;
             if (this.lastInjRaw !== null && this.lastInjChangeT > 0) {
-                const dtS = (nowMs - this.lastInjChangeT) / 1000;
+                const effT = (injRaw !== this.lastInjRaw && sampleT > this.lastInjChangeT) ? sampleT : nowMs;
+                const dtS = (effT - this.lastInjChangeT) / 1000;
                 if (dtS > 5.0) {
                     this.injAccCounts = 0;
                     this.injAccDtS = 0;
                     this.lastInjRaw = injRaw;
-                    this.lastInjChangeT = nowMs;
+                    this.lastInjChangeT = effT;
                 } else if (injRaw !== this.lastInjRaw && dtS >= 0.02) {
                     // UInt16 counter wraps modulo 65536; ignore implausible jumps > 40000
                     const delta = (injRaw >= this.lastInjRaw)
@@ -57,7 +61,7 @@ class EfficiencyTracker {
                     if (delta > 0 && delta < 40000) {
                         this.injAccCounts += delta;
                         this.injAccDtS += dtS;
-                        if (this.injAccDtS >= 0.20) {
+                        if (this.injAccDtS >= 0.16) {
                             this.injFlowUlPerSec = this.injAccCounts / this.injAccDtS;
                             this.injRateT = nowMs;
                             this.injAccCounts = 0;
@@ -65,7 +69,7 @@ class EfficiencyTracker {
                         }
                     }
                     this.lastInjRaw = injRaw;
-                    this.lastInjChangeT = nowMs;
+                    this.lastInjChangeT = effT;
                 } else if (dtS >= 0.9 && injRaw === this.lastInjRaw) {
                     // Counter stopped advancing (DFCO coasting or engine off)
                     this.injFlowUlPerSec = 0;
@@ -76,7 +80,7 @@ class EfficiencyTracker {
                 }
             } else {
                 this.lastInjRaw = injRaw;
-                this.lastInjChangeT = nowMs;
+                this.lastInjChangeT = sampleT;
             }
         }
         // Calibrate fixed physical uL-per-count scale when DME UDS fuelRate (L/h) is available alongside live counter rate
@@ -108,7 +112,7 @@ class EfficiencyTracker {
             ? s.bcFuelLPer100km : null;
         if (bcL100 !== null) this.lastBcL100 = bcL100;
 
-        this._updateInjectionFlow(s.injVolumeRaw, t, dmeFuelLh, rpm);
+        this._updateInjectionFlow(s.injVolumeRaw, t, dmeFuelLh, rpm, s.injVolumeT);
 
         // Determine instantaneous fuel flow (L/h): prefer fast SOME/IP injection counter once calibrated
         // against DME UDS fuelRate so throttle changes and DFCO respond immediately between UDS reads.

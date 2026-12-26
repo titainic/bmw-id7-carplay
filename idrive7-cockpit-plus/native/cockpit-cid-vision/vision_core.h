@@ -61,11 +61,15 @@ struct ImageRgba {
 
 struct ParsedLane {
     bool hi = false;
+    // Display-only strip in lane.rgba. Never a PMG direction or recommendation.
+    int glyphX = 0, glyphW = 0;
     std::vector<std::string> follows; // BMW TurnDirection enums
     std::vector<std::string> others;
 };
 
 struct LaneResult {
+    int backgroundPct = -1, searchOffset = 0;
+    const char *detail = "";
     bool active = false;
     std::string appName;              // "amap", "baidu", or "unknown"
     std::string roiName;
@@ -75,6 +79,8 @@ struct LaneResult {
 };
 
 struct JunctionResult {
+    bool media = false;
+    float aspect = 0;
     bool active = false;
     std::string roiName;
     RoiPct box;                       // Frame-% bounding box of detected junction diagram
@@ -107,6 +113,10 @@ bool detectGuidanceHeader(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelF
 // into BMW TurnDirection enum names for OEM native lane injection.
 std::vector<ParsedLane> classifyLaneArrows(const ImageRgba &cutout, bool isDarkCard);
 
+// Validate extracted lane cutout before restoring glyph columns onto the HUD.
+bool isValidLaneCutout(const ImageRgba &cutout, const std::vector<ParsedLane> &lanes,
+                       bool strictCardBottom);
+
 // Extract transparent RGBA lane cutout + structured lane list (dynamic card/junction anchor + ROI fallback).
 bool extractLaneCutout(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelFormat fmt,
                        const VisionConfig &cfg, LaneResult *out, int precomputedSide = -1,
@@ -126,6 +136,9 @@ void makePreviewRgb24(const uint8_t *frame, uint32_t fw, uint32_t fh, PixelForma
 class VisionPipeline {
 public:
     void reset();
+    void advanceTurn();
+    int lockedSide() const { return lockedSide_; }
+    int oppositeHits() const { return oppSideStreak_; }
     bool needsConfirmation() const {
         return laneHitStreak_ == 1 || juncHitStreak_ == 1 ||
                (laneCommitted_ && laneMissStreak_ == 1) ||
@@ -139,6 +152,7 @@ public:
 private:
     int pendingSide_ = 0;
     bool dashboard_ = false;
+    bool freshJunction_ = false;
     RoiPct pendingLane_, pendingJunction_;
     std::string laneSignature_;
     int lockedSide_ = 0;

@@ -252,14 +252,31 @@ function decodeDescription(b, isHighwayExit) {
     return { road, exitBadge, shields };
 }
 
+function sanitizeRawMeters(rawD, fmtM) {
+    if (!isFinite(rawD) || rawD <= 0 || rawD >= 1000000) return null;
+    const m = Math.round(rawD);
+    if (typeof fmtM === 'number' && isFinite(fmtM) && fmtM >= 50 && m < 5) return null;
+    return m;
+}
+
+function nextIntSig(ni) {
+    if (!ni) return '';
+    return [ni.road || '', ni.dist || '', ni.unit || '', ni.rawMeters != null ? ni.rawMeters : ''].join('|');
+}
+
 function decodeEvent(e) {
     const u = unionOf(e);
     if (!u) return null;
     const b = u.body;
 
+    const fd = b && b.formattedDistance;
+    const rawD = isObj(fd) ? Number(fd.rawDistance) : NaN;
+
     if (u.kind === 'passiveManeuver') {
         const d = distOf(b);
-        if (!d.dist) return null;
+        const fmtM = d.dist ? metres(d) : null;
+        const rawMeters = sanitizeRawMeters(rawD, fmtM);
+        if (!d.dist && rawMeters === null) return null;
         const dtd = Number(b.distanceToDestination);
         const desc = decodeDescription(b, false);
         return {
@@ -275,6 +292,7 @@ function decodeEvent(e) {
             dist: d.dist,
             unit: d.unit,
             uk: d.uk,
+            rawMeters,
             road: desc.road,
             exitBadge: desc.exitBadge,
             shields: desc.shields,
@@ -285,6 +303,7 @@ function decodeEvent(e) {
 
     const base = baseDecodeEvent(e);
     if (!base) return null;
+    const rawMeters = sanitizeRawMeters(rawD, metres(base));
     if (u.kind === 'intersection' && base.dir === 'NONE' && b && b.turnDirection !== undefined) {
         const altDir = enumOf('TurnDirection', b.turnDirection);
         if (altDir) base.dir = altDir;
@@ -292,10 +311,21 @@ function decodeEvent(e) {
     const isHwyExit = base.kind === 'branch' || /^EXIT_/.test(base.geom || '');
     const desc = decodeDescription(b, isHwyExit);
     base.passive = false;
+    base.rawMeters = rawMeters;
     base.road = desc.road;
     base.exitBadge = desc.exitBadge;
     base.shields = desc.shields;
     return base;
+}
+
+function eventDistMeters(ev) {
+    if (!ev) return null;
+    const dm = metres(ev);
+    if (typeof dm === 'number' && isFinite(dm) && dm >= 0) return dm;
+    if (!ev.unreliable && typeof ev.rawMeters === 'number' && isFinite(ev.rawMeters) && ev.rawMeters > 0) {
+        return ev.rawMeters;
+    }
+    return null;
 }
 
 function decodeEvents(reply) {
@@ -319,7 +349,7 @@ function decodeEvents(reply) {
         out.uids.push(isFinite(uid) ? uid : null);
     }
     if (out.events.length >= 2 && out.events[0].passive && !out.events[1].passive) {
-        const d1 = metres(out.events[1]);
+        const d1 = eventDistMeters(out.events[1]);
         if (d1 !== null && d1 <= 300) {
             out.events.shift();
             out.uids.shift();
@@ -333,7 +363,8 @@ function decodeNextIntersection(v) {
     const d = distOf({ formattedDistance: v.distance });
     const desc = decodeDescription({ description: v.intersection }, false);
     const rawD = isObj(v.distance) ? Number(v.distance.rawDistance) : NaN;
-    const rawMeters = (isFinite(rawD) && rawD > 0 && rawD < 1000000) ? Math.round(rawD) : null;
+    const fmtM = d.dist ? metres(d) : null;
+    const rawMeters = sanitizeRawMeters(rawD, fmtM);
     if (!d.dist && !desc.road && rawMeters === null) return null;
     return {
         kind: 'turn',
@@ -354,6 +385,79 @@ function decodeNextIntersection(v) {
         unreliable: false,
         dtd: null,
     };
+}
+
+// A formatted turn label can lag a maneuver by one intersection. Require
+// two distinct pairs of fresh distances from the same source & maneuver epoch
+// with strictly increasing timestamps and consistent downstream offset.
+// Supports both Guidance.nextIntersection (1.8s window) and GuidanceEventList fallback (3.5s window, e.g. Amap CarPlay).
+function laneRange(tracker, now, projected) {
+    if (!projected) { tracker.rangeSample = null; return null; }
+    let span = null, turnAt = -Infinity, maxAge = 1800, turnSrc = '';
+    const ni = tracker.nextInt;
+    if (ni && !ni.unreliable && Number.isFinite(ni.rawMeters) && ni.rawMeters > 0 &&
+        (tracker.nextIntEpoch === undefined || tracker.nextIntEpoch === tracker.laneEpoch) &&
+        Number.isFinite(tracker.nextIntAt) &&
+        now >= tracker.nextIntAt && now - tracker.nextIntAt <= 1800) {
+        span = ni.rawMeters;
+        turnAt = tracker.nextIntAt;
+        maxAge = 1800;
+        turnSrc = 'nextInt';
+    } else if (tracker.turn && !tracker.turn.unreliable &&
+        (tracker.turnEpoch === undefined || tracker.turnEpoch === tracker.laneEpoch) &&
+        Number.isFinite(tracker.turnAt) && now >= tracker.turnAt && now - tracker.turnAt <= 3500) {
+        let rawM = null;
+        if (Number.isFinite(tracker.turn.rawMeters) && tracker.turn.rawMeters > 0) {
+            rawM = tracker.turn.rawMeters;
+        } else if (tracker.turn.unit === 'm') {
+            rawM = Math.round(metres(tracker.turn) || 0);
+        }
+        if (Number.isFinite(rawM) && rawM > 0) {
+            span = rawM;
+            turnAt = tracker.turnAt;
+            maxAge = 3500;
+            turnSrc = 'events';
+        }
+    }
+    let total = null, destAt = -Infinity, destSrc = '';
+    const rf = tracker.rawFinal;
+    if (rf && rf.epoch === tracker.laneEpoch && Number.isFinite(rf.total) && rf.total > 0 &&
+        now >= rf.at && now - rf.at <= maxAge) {
+        total = rf.total;
+        destAt = rf.at;
+        destSrc = 'rawFinal:' + (rf.src || 'default');
+    } else if (turnSrc === 'events' && tracker.finalDest && tracker.finalDest.epoch === tracker.laneEpoch &&
+        Number.isFinite(tracker.finalDest.total) && tracker.finalDest.total > 0 &&
+        now >= tracker.finalDest.at && now - tracker.finalDest.at <= maxAge) {
+        total = tracker.finalDest.total;
+        destAt = tracker.finalDest.at;
+        destSrc = 'finalDest:' + tracker.finalDest.src;
+    }
+    const maxSkew = maxAge > 1800 ? 2200 : 1100;
+    const maxStep = maxAge > 1800 ? 4500 : 3000;
+    const maxDrift = maxAge > 1800 ? 25 : 12;
+    if (!turnSrc || !destSrc || !Number.isFinite(span) || span <= 0 || !Number.isFinite(total) || total <= 0 ||
+        Math.abs(destAt - turnAt) > maxSkew || span > total || span > 65535) {
+        tracker.rangeSample = null;
+        return null;
+    }
+    const pairSrc = turnSrc + '|' + destSrc;
+    const prev = tracker.rangeSample;
+    // The destination and next turn arrive independently. Wait for both
+    // members of the next pair instead of consuming a fresh total too soon;
+    // reset confirmation whenever the data source changes.
+    if (!prev || prev.src !== pairSrc || (prev.at !== destAt && prev.turnAt !== turnAt)) {
+        const offset = total - span;
+        const ok = Boolean(prev && prev.src === pairSrc && prev.epoch === tracker.laneEpoch &&
+            destAt > prev.at && turnAt > prev.turnAt &&
+            destAt - prev.at < maxStep && turnAt - prev.turnAt < maxStep &&
+            Math.abs(prev.offset - offset) <= maxDrift &&
+            total <= prev.total && span <= prev.span);
+        tracker.rangeSample = { src: pairSrc, epoch: tracker.laneEpoch, at: destAt, turnAt, total, span, offset, ok };
+    }
+    const sample = tracker.rangeSample;
+    return sample.ok && sample.src === pairSrc && sample.at === destAt && sample.turnAt === turnAt
+        ? { epoch: sample.epoch, total: sample.total, span: sample.span } : null;
 }
 
 function decodeDestinationInfo(v) {
@@ -575,18 +679,26 @@ class NavTracker {
         this.route = { state: null, provider: null, carplay: false, aa: false, sureSeen: false, resetAt: -Infinity };
         this.turn = null;
         this.turnAt = -Infinity;
+        this.turnEpoch = 0;
         this.dart = null;
         this.dartAt = -Infinity;
         this.renderedTurn = null;
         this.renderedTurnAt = -Infinity;
         this.nextInt = null;
         this.nextIntAt = -Infinity;
+        this.nextIntEpoch = 0;
         this.nextIntMeters = null;
         this.nextIntMetersAt = -Infinity;
         this.dest = null;
         this.destAt = -Infinity;
+        this.finalDest = null;
         this.emptyEventPolls = 0;
         this.zeroRemainSince = 0;
+        this._zeroFinalSince = 0;
+        this._hadValidFinalDest = false;
+        this._destClearedAt = -Infinity;
+        this._emptyPollsAfterDestClear = 0;
+        this._arrivedSuppressedKey = '';
         this.lanes = null;
         this.lanesAt = -Infinity;
         this.lanePromo = null;
@@ -669,18 +781,29 @@ class NavTracker {
 
     _reset(nowMs, keepBmwDart) {
         ++this.laneEpoch;
+        this.rawFinal = this.rangeSample = null;
         this.displayLaneKey = '';
         this.turn = null;
         if (!keepBmwDart) {
             this.dart = null;
             this.renderedTurn = null;
             this.nextInt = null;
+            this.nextIntEpoch = 0;
             this.nextIntMeters = null;
         }
+        this.turnEpoch = 0;
         this.dest = null;
         this.destAt = -Infinity;
+        this.finalDest = null;
+        this.rawFinal = null;
+        this.rangeSample = null;
         this.emptyEventPolls = 0;
         this.zeroRemainSince = 0;
+        this._zeroFinalSince = 0;
+        this._hadValidFinalDest = false;
+        this._destClearedAt = -Infinity;
+        this._emptyPollsAfterDestClear = 0;
+        this._arrivedSuppressedKey = '';
         this.lanes = null;
         this.lanePromo = null;
         this.routeEverHadNativeLanes = false;
@@ -776,6 +899,16 @@ class NavTracker {
 
     feedField(src, name, v, nowMs) {
         const now = typeof nowMs === 'number' ? nowMs : mono();
+        if (src === 'carplay' && name === 'onScreenChange') {
+            const owner = isObj(v) ? v.screenOwner : v;
+            const next = owner === 0 || owner === 'PROJECTED' ? 'PROJECTED' :
+                owner === 1 || owner === 'NATIVE' ? 'NATIVE' : '';
+            if (next && next !== this.screenOwner) {
+                this.screenOwner = next;
+                this.screenSeq = (this.screenSeq || 0) + 1;
+            }
+            return;
+        }
         const was = this.routing();
         const wasSure = this.routeSure();
         const oldGuide = this.guideSource();
@@ -794,8 +927,11 @@ class NavTracker {
             if (typeof act === 'boolean') this.route[src === 'carplay' ? 'carplay' : 'aa'] = act;
         } else if (name === 'conclusiveDart') {
             this.dart = decodeDart(v);
-            this.dartAt = now;
-            if (this.dart) this._noteManeuver(this.dart, now);
+            this.dartAt = this.dart ? now : -Infinity;
+            if (this.dart) {
+                this._arrivedSuppressedKey = '';
+                this._noteManeuver(this.dart, now);
+            }
         } else if (name === 'currentLaneGuiding') {
             const g = this.guideSource();
             if ((src === 'phone' && g === 'BMW') || (src === 'guidance' && (g === 'CAR_PLAY' || g === 'ANDROID_AUTO') && this.lanes && !decodeLanes(v))) {
@@ -844,10 +980,27 @@ class NavTracker {
             }
         } else if (name === 'nextIntersection') {
             this.rawNextIntersection = v;
+            const prevSig = nextIntSig(this.nextInt);
             const ni = decodeNextIntersection(v);
             this.nextInt = ni;
             if (ni) {
+                const sig = nextIntSig(ni);
+                if (this._arrivedSuppressedKey && sig !== this._arrivedSuppressedKey) {
+                    this._arrivedSuppressedKey = '';
+                    this._zeroFinalSince = 0;
+                } else if (this._zeroFinalSince > 0 && (now - this._zeroFinalSince >= 8000)) {
+                    if (prevSig && sig === prevSig) {
+                        if (!this._arrivedSuppressedKey) this._arrivedSuppressedKey = sig;
+                    } else {
+                        this._arrivedSuppressedKey = '';
+                        this._zeroFinalSince = 0;
+                    }
+                }
+                if (this._destClearedAt > -Infinity && now > this._destClearedAt) {
+                    this._emptyPollsAfterDestClear = 0;
+                }
                 this.nextIntAt = now;
+                this.nextIntEpoch = this.laneEpoch;
                 if (typeof ni.rawMeters === 'number') {
                     this.nextIntMeters = ni.rawMeters;
                     this.nextIntMetersAt = now;
@@ -856,15 +1009,34 @@ class NavTracker {
                     if (typeof nm === 'number' && isFinite(nm) && nm > 0) {
                         this.nextIntMeters = Math.round(nm);
                         this.nextIntMetersAt = now;
+                    } else {
+                        this.nextIntMeters = null;
+                        this.nextIntMetersAt = -Infinity;
                     }
+                } else {
+                    this.nextIntMeters = null;
+                    this.nextIntMetersAt = -Infinity;
                 }
             } else {
                 this.nextIntAt = -Infinity;
+                this.nextIntEpoch = 0;
                 this.nextIntMeters = null;
                 this.nextIntMetersAt = -Infinity;
             }
         } else if (name === 'waypoints' || name === 'finalDestinationInfo' || name === 'nextDestinationInfo') {
             if (!this.routing() || this.phonesMismatch()) return;
+            const isFinalSrc = name === 'waypoints' || name === 'finalDestinationInfo';
+            const last = isFinalSrc ? (Array.isArray(v) ? v[v.length - 1] : v) : null;
+            if (isFinalSrc) {
+                const dist = last && (last.formattedDistance || last.distanceToDestination);
+                const metresLeft = dist && dist.rawDistance;
+                this.rawFinal = Number.isFinite(metresLeft) && metresLeft>0 && metresLeft<=1000000 ?
+                    {at:now,epoch:this.laneEpoch,total:Math.round(metresLeft),src:name} : null;
+                const lastDi = last ? decodeDestinationInfo(last) : null;
+                this.finalDest = (lastDi && Number.isFinite(lastDi.remainMeters) && lastDi.remainMeters > 0)
+                    ? { at: now, epoch: this.laneEpoch, total: Math.round(lastDi.remainMeters), src: name }
+                    : null;
+            }
             const di = decodeDestinationInfo(v);
             if (di) {
                 if (src === 'guidance' && name === 'nextDestinationInfo' && this.dest && (now - this.destAt < 3000)) {
@@ -874,15 +1046,28 @@ class NavTracker {
                     this.destAt = now;
                     if (di.remainMeters === 0 && (di.remainSec === null || di.remainSec <= 0)) {
                         if (!this.zeroRemainSince) this.zeroRemainSince = now;
+                        if (isFinalSrc && !this._zeroFinalSince) this._zeroFinalSince = now;
                     } else {
                         this.zeroRemainSince = 0;
+                        this._zeroFinalSince = 0;
+                        this._destClearedAt = -Infinity;
+                        this._emptyPollsAfterDestClear = 0;
+                        this._arrivedSuppressedKey = '';
+                        if (isFinalSrc) this._hadValidFinalDest = true;
                     }
                 }
-            } else if (name === 'waypoints' || name === 'finalDestinationInfo') {
+            } else if (isFinalSrc) {
                 // Explicit empty destination list on arrival -> clear stale ETA immediately
                 this.dest = null;
                 this.destAt = -Infinity;
+                this.finalDest = null;
                 this.zeroRemainSince = 0;
+                this._zeroFinalSince = 0;
+                if (this._hadValidFinalDest) {
+                    this._destClearedAt = now;
+                    this._emptyPollsAfterDestClear = 0;
+                    this._hadValidFinalDest = false;
+                }
             }
         }
 
@@ -919,18 +1104,26 @@ class NavTracker {
         this.lastErr = null;
         if (r.events[0]) {
             this.emptyEventPolls = 0;
+            this._arrivedSuppressedKey = '';
             this.turn = Object.assign({}, r.events[0], {
                 then: staleThen(r.uids) ? null : thenOf(r.events[0], r.events[1]),
             });
             this.turnAt = now;
             this._noteManeuver(this.turn, now);
+            this.turnEpoch = this.laneEpoch;
         } else {
             this.emptyEventPolls++;
+            if (this._destClearedAt > -Infinity) this._emptyPollsAfterDestClear++;
             this.turn = null;
             this.turnAt = now;
-            if (this.emptyEventPolls >= 3 && (now - this.dartAt > STALE_MS) && (now - this.renderedTurnAt > STALE_MS)) {
+            this.turnEpoch = 0;
+            const niExpired = (now - this.nextIntAt > STALE_MS);
+            const arrivedAfterNi = (this._emptyPollsAfterDestClear >= 3 && this._destClearedAt >= this.nextIntAt);
+            if ((niExpired || arrivedAfterNi) && (now - this.dartAt > STALE_MS) && (now - this.renderedTurnAt > STALE_MS)) {
                 this.nextInt = null;
+                this.nextIntEpoch = 0;
                 this.nextIntMeters = null;
+                this.nextIntMetersAt = -Infinity;
                 this.nextIntAt = -Infinity;
             }
         }
@@ -971,7 +1164,17 @@ class NavTracker {
         const routeAlive = bmwActive || this.route.carplay === true || this.route.aa === true;
         const dartOk = this.dart && (now - this.dartAt <= STALE_MS || bmwActive);
         const renOk = this.renderedTurn && (now - this.renderedTurnAt <= STALE_MS || bmwActive);
-        const niOk = this.nextInt && routeAlive && (now - this.nextIntAt <= 30000);
+        const confirmedArrived = Boolean(this._zeroFinalSince > 0 && (now - this._zeroFinalSince >= 8000));
+        let niSuppressed = false;
+        if (confirmedArrived && !(this.turn && now - this.turnAt <= STALE_MS) && !dartOk && !renOk) {
+            if (!this._arrivedSuppressedKey && this.nextInt) {
+                this._arrivedSuppressedKey = nextIntSig(this.nextInt);
+            }
+            if (this.nextInt && this._arrivedSuppressedKey && nextIntSig(this.nextInt) === this._arrivedSuppressedKey) {
+                niSuppressed = true;
+            }
+        }
+        const niOk = this.nextInt && routeAlive && !niSuppressed && (now - this.nextIntAt <= 30000);
         let src = '';
         let m = null;
         if (this.turn && now - this.turnAt <= STALE_MS) {
@@ -1035,8 +1238,9 @@ class NavTracker {
         const laneAnimating = Boolean(hasLanes && lanes.anim && lanes.anim.t >= 0 && lanes.anim.t < 1);
         const guide = routeActive ? this.guideSource() : 'NONE';
 
-        const showMeters = show ? metres(show) : null;
-        const nxFresh = routeActive && this.nextIntMeters !== null && (mNow - this.nextIntMetersAt <= 3000);
+        const showMeters = show ? eventDistMeters(show) : null;
+        const arrivedNoShow = Boolean(this._zeroFinalSince > 0 && (mNow - this._zeroFinalSince >= 8000) && !show);
+        const nxFresh = routeActive && !arrivedNoShow && this.nextIntMeters !== null && (mNow - this.nextIntMetersAt <= 3000);
         let turnDistMeters = null;
         if (routeActive) {
             if (nxFresh && (showMeters === null || Math.abs(showMeters - this.nextIntMeters) <= 250 || showMeters < 1000)) {
@@ -1168,10 +1372,12 @@ class NavTracker {
             lanes,
             hasLanes,
             laneEpoch: this.laneEpoch,
+            screenOwner: this.screenOwner, screenSeq: this.screenSeq,
             routeEverHadNativeLanes: Boolean(routeActive && this.routeEverHadNativeLanes),
             hasStackedLanes,
             laneAnimating,
             turnDistMeters,
+            laneRange: laneRange(this,mNow,isProjected),
             needsJunction: maneuverNeedsJunction,
             junctionTrigger,
             junctionDistMeters: junctionTrigger ? turnDistMeters : null,
@@ -1212,7 +1418,7 @@ class NavTracker {
                 name: 'carplay',
                 iface: 'de.bmw.infotainment.a4a.carplay.CarPlayManager',
                 inst: 'CarPlayManagerInst1',
-                fields: ['projectedGuidanceActive'],
+                fields: ['projectedGuidanceActive', 'onScreenChange'],
             },
             {
                 name: 'androidauto',
@@ -1393,7 +1599,7 @@ module.exports = {
     decodeLanes,
     decodeDart,
     decodeNextIntersection,
-    decodeDestinationInfo,
+    laneRange, decodeDestinationInfo,
     decodeRenderedContent,
     parseHudStatusText,
     parseWazeHudShowing,

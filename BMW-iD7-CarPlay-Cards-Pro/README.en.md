@@ -5,7 +5,7 @@
 [中文 README](./README.md) · [🚀 Quick Install](#-quick-install-choose-either-track) · [⚠️ Before You Install](#-before-you-install) · [📝 Changelog](./CHANGELOG.md) · [📜 Attribution Notice](./NOTICE)
 
 > **Free & Open Source · GPL-3.0 · Author: Benn**
-> Refined across **31 iterations** and **58 real-road vehicle test cases** on BMW iDrive 7 (MGU). Built as a drop-in overlay enhancement on top of `cluster-render` + `waze-on-cluster`, with deep support for **Amap (高德)** and **Baidu Maps (百度地图)** alongside obsidian liquid-metal rim day/night aesthetics.
+> Refined across **33 iterations** and **62 real-road vehicle test cases** on BMW iDrive 7 (MGU). Built as a drop-in overlay enhancement on top of `cluster-render` + `waze-on-cluster`, with deep support for **Amap (高德)** and **Baidu Maps (百度地图)** alongside obsidian liquid-metal rim day/night aesthetics.
 
 ---
 
@@ -22,7 +22,7 @@ This repository intentionally **does not bundle base projection binaries** (`clu
 
 ## ✨ Key Improvements vs. Upstream / Stock
 
-| Area | Upstream / Stock | `BMW-iD7-CarPlay-Cards-Pro` (v31) |
+| Area | Upstream / Stock | `BMW-iD7-CarPlay-Cards-Pro` (v37) |
 |---|---|---|
 | **Navigation Apps** | Protocol card blank on Amap/Baidu; stock capture misses Baidu | **Full Amap + Baidu Maps support** (split / fullscreen / 2D / 3D / top toolbar / **Amap split-screen real-view street junction photos**, plus full-theme idle-card suppression) |
 | **Seamless Day/Night Adaptation** | Color inversion or muddy cards on theme/map switches | **Auto-adapts across Dark/Light HMI × Day/Night Map × Split/Fullscreen (8 combos)** — seamless switching through tunnels & dusk/dawn |

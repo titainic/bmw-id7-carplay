@@ -26,7 +26,7 @@ const DEFAULT_CFG_PATHS = [
 const DEFAULT_LAYOUT = {
     carplayJunction: { x: 32.0, y: 22.0, w: 36.0, h: 56.0 },
     hudJunction: { x: 446, y: 142, w: 208, h: 160 },
-    hudLane: { x: 426, y: 332, w: 248, h: 48 },
+    hudLane: { x: 426, y: 342, w: 248, h: 52 },
 };
 
 function writeAtomic(filePath, content) {
@@ -45,32 +45,116 @@ function writeAtomic(filePath, content) {
     }
 }
 
-function detectHotspotInfo() {
-    const ifaces = os.networkInterfaces();
-    const preferred = ['wlan_bridge', 'ap0', 'wlan0', 'uap0'];
-    for (let i = 0; i < preferred.length; i++) {
-        const list = ifaces[preferred[i]];
+const WIRELESS_IFACE_RE = /^(?:wlan_bridge|ap0|wlan0|uap0|wlan\d+|p2p-[A-Za-z0-9_-]+)$/;
+const PRIVATE_IPV4_RE = /^(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}$/;
+
+function _readNetText(filePath) {
+    try { return fs.readFileSync(filePath, 'utf8'); } catch (e) { return ''; }
+}
+
+function _parseRouteIfaces(routeText) {
+    const def = Object.create(null);
+    const lines = String(routeText || '').split(/\r?\n/);
+    for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].trim().split(/\s+/);
+        if (cols.length >= 4 && cols[1] === '00000000' && (parseInt(cols[3], 16) & 0x2) !== 0) def[cols[0]] = true;
+    }
+    return def;
+}
+
+function _parseArpActiveIfaces(arpText) {
+    const active = Object.create(null);
+    const lines = String(arpText || '').split(/\r?\n/);
+    for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].trim().split(/\s+/);
+        if (cols.length >= 6 && (parseInt(cols[2], 16) & 0x2) !== 0 && cols[3] !== '00:00:00:00:00:00') active[cols[5]] = true;
+    }
+    return active;
+}
+
+function _ipToProcHexLE(ip) {
+    const p = String(ip || '').split('.');
+    if (p.length !== 4) return '';
+    let out = '';
+    for (let i = 3; i >= 0; i--) {
+        const n = Number(p[i]);
+        if (!isFinite(n) || n < 0 || n > 255) return '';
+        out += (n < 16 ? '0' : '') + n.toString(16).toUpperCase();
+    }
+    return out;
+}
+
+function _parseEstablishedLocalIps(tcpText) {
+    const ips = Object.create(null);
+    const lines = String(tcpText || '').split(/\r?\n/);
+    for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].trim().split(/\s+/);
+        if (cols.length >= 4 && cols[3] === '01') {
+            const hexIp = String(cols[1]).split(':')[0];
+            if (hexIp && hexIp !== '0100007F' && hexIp !== '00000000') ips[hexIp.toUpperCase()] = true;
+        }
+    }
+    return ips;
+}
+
+function detectHotspotInfo(opts) {
+    const o = opts || {};
+    const platform = o.platform || process.platform;
+    const ifaces = o.interfaces || os.networkInterfaces();
+    const isLinux = platform === 'linux';
+    const hasCustomNet = o.routeText !== undefined || o.arpText !== undefined || o.tcpText !== undefined || o.operstates !== undefined;
+    const routeText = o.routeText !== undefined ? o.routeText : (isLinux ? _readNetText('/proc/net/route') : '');
+    const arpText = o.arpText !== undefined ? o.arpText : (isLinux ? _readNetText('/proc/net/arp') : '');
+    const tcpText = o.tcpText !== undefined ? o.tcpText : (isLinux ? _readNetText('/proc/net/tcp') : '');
+    const defRoutes = _parseRouteIfaces(routeText);
+    const arpActive = _parseArpActiveIfaces(arpText);
+    const estIps = _parseEstablishedLocalIps(tcpText);
+    const getOper = (name) => {
+        if (o.operstates && typeof o.operstates[name] === 'string') return o.operstates[name].trim().toLowerCase();
+        if (!isLinux) return 'up';
+        return _readNetText('/sys/class/net/' + name + '/operstate').trim().toLowerCase() || 'unknown';
+    };
+    const keys = Object.keys(ifaces || {});
+    const cands = [];
+    for (let i = 0; i < keys.length; i++) {
+        const name = keys[i];
+        const isWifi = WIRELESS_IFACE_RE.test(name);
+        if (isLinux && !isWifi) continue;
+        if (!isLinux && /^(?:lo|loopback|veth|docker|br-)/i.test(name)) continue;
+        const list = ifaces[name];
         if (!Array.isArray(list)) continue;
+        const oper = getOper(name);
         for (let j = 0; j < list.length; j++) {
-            if (list[j].family === 'IPv4' && !list[j].internal) {
-                return { ip: list[j].address, iface: preferred[i] };
-            }
+            const addr = list[j];
+            if (!addr || (addr.family !== 'IPv4' && addr.family !== 4) || addr.internal) continue;
+            const ip = String(addr.address || '');
+            if (!PRIVATE_IPV4_RE.test(ip)) continue;
+            const isBridge = /^(?:wlan_bridge|ap0|uap0|p2p-)/.test(name);
+            const isIphone = /^172\.20\.10\./.test(ip);
+            const isUp = oper === 'up';
+            const isDown = oper === 'down';
+            const hasDefRoute = Boolean(defRoutes[name]);
+            const hasArp = Boolean(arpActive[name]);
+            const hex = _ipToProcHexLE(ip);
+            const hasEstTcp = Boolean(hex && estIps[hex]);
+            let score = 0;
+            if (isWifi) score += 20;
+            if (isUp) score += 40;
+            else if (isDown) score -= 80;
+            if (isIphone && !isDown && !isBridge) score += 120;
+            if (hasDefRoute && !isDown && !isBridge) score += 100;
+            if (!isBridge && hasArp && !isDown) score += 50;
+            if (isBridge && !isDown && (hasArp || hasEstTcp)) score += 110;
+            if (hasEstTcp && !isDown && !isBridge) score += 40;
+            if (!hasCustomNet && !isLinux && isWifi) score += 30;
+            if (isBridge) score += 10;
+            else if (name === 'wlan0') score += 5;
+            cands.push({ ip, iface: name, score });
         }
     }
-    const keys = Object.keys(ifaces);
-    const patterns = [/^172\.16\./, /^172\.20\.10\./, /^192\.168\./];
-    for (let p = 0; p < patterns.length; p++) {
-        for (let i = 0; i < keys.length; i++) {
-            const list = ifaces[keys[i]];
-            if (!Array.isArray(list)) continue;
-            for (let j = 0; j < list.length; j++) {
-                if (list[j].family === 'IPv4' && !list[j].internal && patterns[p].test(list[j].address)) {
-                    return { ip: list[j].address, iface: keys[i] };
-                }
-            }
-        }
-    }
-    return { ip: '172.16.222.1', iface: 'wlan_bridge' };
+    if (!cands.length) return { ip: '', iface: '' };
+    cands.sort((a, b) => (b.score - a.score) || (a.iface < b.iface ? -1 : a.iface > b.iface ? 1 : 0));
+    return { ip: cands[0].ip, iface: cands[0].iface };
 }
 
 function detectHotspotIp() {
@@ -254,20 +338,37 @@ class CidVisionClient {
         const laneOutputMode = (req && req.laneOutputMode === 'oem') ? 'oem' : 'cutout';
         const calibrate = Boolean((req && req.calibrate) || (this._webInfo && this._webInfo.active));
         const recordFrames = Boolean(req && req.recordFrames);
+        const laneTrace = (req && req.laneTrace) || '';
         const epoch = (req && req.laneEpoch) || 0;
         if (epoch !== this._laneEpoch) {
             this._laneEpoch = epoch;
+            this.state.junction.active = false;
+            this.state.junction.hash = '';
+            this._juncReadAt = 0;
+            this.lastStateReadMs = 0;
             this.state.lane.active = false;
             this.state.oemLane.active = false;
         }
-        const key = (active ? '1' : '0') + (needLane ? '1' : '0') + (needJunction ? '1' : '0') + (calibrate ? '1' : '0') + (recordFrames ? '1' : '0') + ':' + laneOutputMode + ':' + epoch;
+        const screenSeq = (req && req.screenSeq) || 0;
+        if (screenSeq !== this._screenSeq && screenSeq) {
+            this._resumeAfter = now;
+            this.lastStateReadMs = 0;
+            this._clearImages();
+        }
+        this._screenSeq = screenSeq;
+        const range = active && needLane && laneOutputMode === 'oem' && req.laneRange || null;
+        const key = (active ? '1' : '0') + (needLane ? '1' : '0') + (needJunction ? '1' : '0') + (calibrate ? '1' : '0') + (recordFrames ? '1' : '0') + ':' + laneOutputMode + ':' + epoch + ':' + screenSeq + ':' + laneTrace + (range ? ':' + range.total + '/' + range.span : '');
         // Write immediately on state transition, or heartbeat every 3s while active/calibrating
-        const due = key !== this.lastCtrlKey || ((active || calibrate) && now - this.lastCtrlWriteMs >= 3000);
+        const due = key !== this.lastCtrlKey || ((active || calibrate || laneTrace) && now - this.lastCtrlWriteMs >= 3000);
         if (!due) return;
         const requested = Boolean(active || calibrate);
         if (this._lastCtrlActive !== false && !requested) {
             this._resumeAfter = now;
             this._clearImages();
+        }
+        if (requested && this._lastCtrlActive === false) {
+            this.lastStateReadMs = 0;
+            this._resumeAfter = now;
         }
         this._lastCtrlActive = requested;
         if (key === this._failedKey && now < this._retryAt) return;
@@ -275,9 +376,10 @@ class CidVisionClient {
             active,
             needLane,
             needJunction,
-            laneOutputMode, laneEpoch: epoch,
+            laneOutputMode, laneEpoch: epoch, screenSeq, laneRange: range,
+            screenProjected: !!(req && req.screenOwner === 'PROJECTED'),
             calibrate,
-            recordFrames,
+            recordFrames, laneTrace,
             ts: now,
         }) + '\n';
         if (!writeAtomic(path.join(this.shmDir, 'control.json'), payload)) {
@@ -291,7 +393,31 @@ class CidVisionClient {
         this.lastCtrlWriteMs = now;
     }
 
+    // Two bounded slots per image. Publish the back slot only after a complete read.
+    _image(name, meta, capacity) {
+        const size = meta.w * meta.h * 4;
+        if (!Number.isSafeInteger(size) || size <= 0 || size > capacity) throw new Error('image size');
+        const pools = this._pools || (this._pools = {});
+        const pool = pools[name] || (pools[name] = { slots: [], index: 0 });
+        const i = 1 - pool.index;
+        const fd = fs.openSync(path.join(this.shmDir, name + '.rgba'), 'r');
+        try {
+            if (fs.fstatSync(fd).size !== size) throw new Error('frame changed');
+            if (!pool.slots[i]) {
+                pool.slots[i] = Buffer.allocUnsafe(capacity);
+                this.state.imagePoolKB = (this.state.imagePoolKB || 0) + capacity / 1024;
+            }
+            const buf = pool.slots[i].slice(0, size);
+            if (fs.readSync(fd, buf, 0, size, 0) !== size) throw new Error('short frame');
+            pool.index = i;
+            return buf;
+        } finally { fs.closeSync(fd); }
+    }
+
     _clearImages() {
+        this._pools = null;
+        this.state.imagePoolKB = 0;
+        this.state.laneHeld = false;
         this.state.grabberAlive = false;
         this.state.detected = null;
         this.state.oemLane.active = false;
@@ -334,7 +460,10 @@ class CidVisionClient {
         }
 
         this.state.rev = Number(raw.rev) || 0;
+        if (this._screenSeq && raw.screenSeq !== undefined && raw.screenSeq !== this._screenSeq) raw.grabberAlive = false;
         this.state.grabberAlive = Boolean(raw.grabberAlive);
+        this.state.captureStats = raw.captureStats;
+        this.state.laneHeld = Boolean(raw.laneHeld);
         this.state.frames = Number(raw.frames) || 0;
         this.state.side = typeof raw.side === 'string' && raw.side ? raw.side : 'unknown';
         this.state.app = typeof raw.app === 'string' && raw.app ? raw.app : 'unknown';
@@ -352,11 +481,23 @@ class CidVisionClient {
             const oStat = fs.statSync(oPath);
             if (now - oStat.mtimeMs < 15000) {
                 const oj = JSON.parse(fs.readFileSync(oPath, 'utf8'));
+                const recovery = {};
+                if (oj.recovery) {
+                    for (const key of ['clears', 'echoes', 'restores', 'missed', 'writesFailed', 'fastRepairs', 'backoffs', 'readClears',
+                        'dispatchMs', 'setterMs', 'echoMs', 'periodMs', 'holdMs', 'repairMs', 'reads', 'readErrors']) {
+                        const n = oj.recovery[key];
+                        if (Number.isSafeInteger(n) && n >= 0) recovery[key] = n;
+                    }
+                }
                 this.state.oemLane = {
-                    active: Boolean(oj && oj.active && (oj.laneEpoch === undefined || oj.laneEpoch === this._laneEpoch)),
+                    active: Boolean(oj && oj.active && (oj.laneEpoch === undefined || oj.laneEpoch === this._laneEpoch) &&
+                        (oj.screenSeq === undefined || oj.screenSeq === this._screenSeq)),
                     mode: String((oj && oj.mode) || 'idle'),
                     endpoint: String((oj && oj.endpoint) || 'none'),
                     laneCount: Number((oj && oj.laneCount) || 0),
+                    carPositionLaneIndex: oj.indices && oj.indices.carPositionLaneIndex,
+                    recommendedLaneIndex: oj.indices && oj.indices.recommendedLaneIndex,
+                    recovery, fallback: Boolean(oj.fallback),
                     sequence: Number(oj.sequence || 0), reason: String(oj.reason || ''),
                     lastError: String((oj && oj.lastError) || ''),
                 };
@@ -372,7 +513,7 @@ class CidVisionClient {
             const parsedLanes = Array.isArray(rLane.lanes) ? rLane.lanes : [];
             if (rLane.hash !== this.state.lane.hash || !this.state.lane.rgba) {
                 try {
-                    const buf = fs.readFileSync(path.join(this.shmDir, 'lane.rgba'));
+                    const buf = this._image('lane', rLane, 264 * 64 * 4);
                     if (buf.length === rLane.w * rLane.h * 4) {
                         this.state.lane = {
                             active: true,
@@ -406,36 +547,29 @@ class CidVisionClient {
             this.state.lane.rgba = null;
             this.state.lane.lanes = [];
         }
-        const rJunc = raw.junction || {};
+        const rJunc = raw.laneEpoch !== undefined && raw.laneEpoch !== this._laneEpoch ? {} : (raw.junction || {});
+        const image = this.state.junction;
         if (rJunc.active && rJunc.w > 0 && rJunc.h > 0 && rJunc.hash) {
-            if (rJunc.hash !== this.state.junction.hash || !this.state.junction.rgba) {
+            if (String(rJunc.hash) !== image.hash || !image.rgba) {
                 try {
-                    const buf = fs.readFileSync(path.join(this.shmDir, 'junction.rgba'));
-                    if (buf.length === rJunc.w * rJunc.h * 4) {
-                        this.state.junction = {
-                            active: true,
-                            w: rJunc.w,
-                            h: rJunc.h,
-                            hash: String(rJunc.hash),
-                            rgba: buf,
-                        };
-                    } else {
-                        this.state.junction.active = false;
-                        this.state.junction.rgba = null;
-                        this.state.junction.hash = '';
-                    }
+                    const rgba = this._image('junction', rJunc, 320 * 280 * 4);
+                    this.state.junction = { active: true, w: rJunc.w, h: rJunc.h, hash: String(rJunc.hash), rgba };
+                    this._juncReadAt = now;
                 } catch (e) {
-                    this.state.junction.active = false;
-                    this.state.junction.rgba = null;
-                    this.state.junction.hash = '';
+                    // A short read during atomic replacement may bridge one poll
+                    // only on this turn. Never show an old maneuver after reset.
+                    if (!this._juncReadAt || now < this._juncReadAt || now - this._juncReadAt > 500)
+                        image.active = false;
                 }
             } else {
-                this.state.junction.active = true;
+                image.active = true;
+                this._juncReadAt = now;
             }
         } else {
-            this.state.junction.active = false;
-            this.state.junction.rgba = null;
-            this.state.junction.hash = '';
+            image.active = false;
+            image.rgba = null;
+            image.hash = '';
+            this._juncReadAt = 0;
         }
 
         // A toolbar can change the ROI without changing the normalized image hash.

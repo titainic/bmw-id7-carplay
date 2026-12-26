@@ -6,7 +6,7 @@
       "kind": "tool",
       "title": "CarPlayCardsPro",
       "description": "BMW iDrive 7 CarPlay cluster lane guidance, adaptive frosted navigation cards & fullscreen sport speed overlay (Amap + Baidu Maps, Author: Benn)",
-      "version": "1.4.1",
+      "version": "1.5.3",
       "mguHmi": [
         "ID7"
       ],

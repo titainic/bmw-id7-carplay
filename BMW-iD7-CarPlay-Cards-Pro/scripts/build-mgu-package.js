@@ -121,7 +121,8 @@ const manifest = {
     kind: 'tool',
     version: VERSION,
     title: 'CarPlayCardsPro',
-    description: 'BMW iDrive 7 CarPlay cluster lane guidance, adaptive frosted navigation cards & fullscreen sport speed overlay (Amap + Baidu Maps, Author: Benn)',
+    author: 'Benn',
+    description: 'BMW iDrive 7 CarPlay cluster lane guidance, adaptive frosted nav cards & fullscreen sport speed (Amap/Baidu; requires waze-on-cluster)',
     files: filesMeta,
     units: unitsMeta,
     enable: [
@@ -157,44 +158,59 @@ const tgzName = TOOL_ID + '@' + VERSION + '.tgz';
 const tgzPath = path.join(DIST_DIR, tgzName);
 fs.writeFileSync(tgzPath, tgzBuf);
 
+const ICON_SRC = path.join(TOOL_DIR, 'icon.png');
+const ICON_NAME = TOOL_ID + '.png';
+const hasIcon = fs.existsSync(ICON_SRC);
+let iconSha256 = null;
+if (hasIcon) {
+    const iconBuf = fs.readFileSync(ICON_SRC);
+    if (iconBuf.length > 128 * 1024) throw new Error('Icon exceeds MGU Store 128 KiB limit: ' + iconBuf.length);
+    fs.writeFileSync(path.join(DIST_DIR, ICON_NAME), iconBuf);
+    iconSha256 = sha256(iconBuf);
+}
+
+const catalogEntry = {
+    id: TOOL_ID,
+    kind: 'tool',
+    title: 'CarPlayCardsPro',
+    author: 'Benn',
+    description: manifest.description,
+    version: VERSION,
+    artifact: {
+        name: tgzName,
+        size: tgzBuf.length,
+        sha256: sha256(tgzBuf),
+        url: 'https://github.com/' + GITHUB_REPO + '/releases/download/v' + VERSION + '/' + tgzName
+    },
+    requires: {
+        'mgu-deploy': '0.7.0',
+        'cluster-render': '0.1.0',
+        'waze-on-cluster': '0.1.0'
+    },
+    mguHmi: ['ID7'],
+    uninstallable: true,
+    texts: {
+        'zh-CN': {
+            title: 'CarPlayCardsPro',
+            description: '宝马 ID7 仪表车道引导、昼夜磨砂导航卡与全屏运动车速（高德/百度，需已装 waze-on-cluster 底座）'
+        },
+        'zh-TW': {
+            title: 'CarPlayCardsPro',
+            description: 'BMW ID7 儀表車道引導、晝夜磨砂導航卡與全螢幕運動車速（高德/百度，需已裝 waze-on-cluster 底座）'
+        },
+        en: {
+            title: 'CarPlayCardsPro',
+            description: manifest.description
+        }
+    }
+};
+if (hasIcon) {
+    catalogEntry.icon = ICON_NAME;
+    catalogEntry.iconSha256 = iconSha256;
+}
 const catalog = {
     schema: 2,
-    components: [
-        {
-            id: TOOL_ID,
-            kind: 'tool',
-            title: 'CarPlayCardsPro',
-            description: manifest.description,
-            version: VERSION,
-            artifact: {
-                name: tgzName,
-                size: tgzBuf.length,
-                sha256: sha256(tgzBuf),
-                url: 'https://github.com/' + GITHUB_REPO + '/releases/download/v' + VERSION + '/' + tgzName
-            },
-            requires: {
-                'mgu-deploy': '0.7.0',
-                'cluster-render': '0.1.0',
-                'waze-on-cluster': '0.1.0'
-            },
-            mguHmi: ['ID7'],
-            uninstallable: true,
-            texts: {
-                'zh-CN': {
-                    title: 'CarPlayCardsPro',
-                    description: '宝马 ID7 仪表车道级引导、昼夜自适应磨砂导航卡与全屏运动车速（高德 + 百度全兼容，Author: Benn）'
-                },
-                'zh-TW': {
-                    title: 'CarPlayCardsPro',
-                    description: 'BMW ID7 儀表車道級引導、晝夜自適應磨砂導航卡與全螢幕運動車速（高德 + 百度全相容，Author: Benn）'
-                },
-                en: {
-                    title: 'CarPlayCardsPro',
-                    description: manifest.description
-                }
-            }
-        }
-    ]
+    components: [catalogEntry]
 };
 fs.writeFileSync(path.join(DIST_DIR, 'catalog.json'), JSON.stringify(catalog, null, 2) + '\n');
 

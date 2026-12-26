@@ -1888,7 +1888,16 @@ function decodeCallState(v) {
     if (v === undefined || v === null) return null;
     if (v === false) return 0;
     if (Array.isArray(v)) {
-        return v.length === 0 ? 0 : decodeCallState(v[0]);
+        if (v.length === 0) return 0;
+        const prio = { 2: 4, 1: 3, 3: 2, 4: 1 };
+        let best = 0;
+        let sawZero = false;
+        for (let i = 0; i < v.length; i++) {
+            const st = decodeCallState(v[i]);
+            if (st === 0) sawZero = true;
+            else if (st !== null && st > 0 && (!best || (prio[st] || 0) > (prio[best] || 0))) best = st;
+        }
+        return best > 0 ? best : (sawZero ? 0 : null);
     }
     if (typeof v === 'object') {
         const inner = v.aggregatedCallState !== undefined ? v.aggregatedCallState
@@ -1984,6 +1993,10 @@ class SignalHub {
         this.onCallStateChange = null;
         this.callState = 0;
         this.callStateChangedAt = 0;
+        this._callSub = null;
+        this._callPollTimer = null;
+        this._callPollNulls = 0;
+        this._callPollErrs = 0;
         this.callEndedAt = 0;
         this.live = { tpms: {}, brakeRestVal: null, rawBraking: null };
         this._bdsGbxFirst = null;
@@ -2075,6 +2088,7 @@ class SignalHub {
                 const s12 = decodeStatusBattery2(v);
                 if (s12 !== null) {
                     this.live.soc12 = s12;
+                    this.live.soc12AtMs = Date.now();
                     markReal();
                 }
             },
@@ -2276,7 +2290,10 @@ class SignalHub {
             if (locked === null) return;
             const wasLocked = Boolean(this.live.carLocked);
             this.live.carLocked = locked;
-            if (wasLocked && !locked && !this.live.huPowerOff) this.wakeUds();
+            if (wasLocked && !locked && !this.live.huPowerOff) {
+                this.wakeUds();
+                if (typeof this._onWakeCallSync === 'function') this._onWakeCallSync();
+            }
         };
         watch('de.bmw.infrastructure.VehicleCondition', {
             VehicleCondition: onVehicleCondition,
@@ -2289,7 +2306,10 @@ class SignalHub {
                 if (off === null) return;
                 const wasOff = Boolean(this.live.huPowerOff);
                 this.live.huPowerOff = off;
-                if (wasOff && !off && !this.live.carLocked) this.wakeUds();
+                if (wasOff && !off && !this.live.carLocked) {
+                    this.wakeUds();
+                    if (typeof this._onWakeCallSync === 'function') this._onWakeCallSync();
+                }
             },
         });
 
@@ -2567,26 +2587,118 @@ class SignalHub {
             },
         });
 
-        watch('de.bmw.infotainment.connectivity.telephony.ConnectivityAggregator', {
-            aggregatedCallState: (v) => {
-                this.live.callStateRaw = (v && typeof v === 'object') ? JSON.stringify(v) : String(v);
-                const st = decodeCallState(v);
-                if (st === null) return;
-                const prev = this.callState;
-                if (st === prev) return;
-                const now = Date.now();
-                this.callState = st;
-                this.callStateChangedAt = now;
-                if (st === 0 && prev > 0) {
-                    this.callEndedAt = now;
-                } else if (st > 0) {
-                    this.callEndedAt = 0;
+        this._callGen = 0;
+        this._callPollInFlight = false;
+        this._callNeedsWakeSync = false;
+        const applyCallState = (v, fromPoll, reqGen) => {
+            if (this.stopped) return;
+            if (fromPoll && (this.isSleeping() || reqGen !== this._callGen)) return;
+            if (!fromPoll) this._callGen++;
+            this.live.callStateRaw = (v && typeof v === 'object') ? JSON.stringify(v) : String(v);
+            let st = decodeCallState(v);
+            const now = Date.now();
+            if (st === null) {
+                if (fromPoll && this.callState > 0) {
+                    this._callPollNulls++;
+                    if (this._callPollNulls >= 2) st = 0;
+                    else return;
+                } else {
+                    return;
                 }
-                if (typeof this.onCallStateChange === 'function') {
-                    try { this.onCallStateChange(st, prev); } catch (e) { /* ignore listener error */ }
+            } else {
+                this._callPollNulls = 0;
+                this._callPollErrs = 0;
+            }
+            const prev = this.callState;
+            if (st === prev) {
+                if (st === 0) this._stopCallPoll();
+                return;
+            }
+            this.callState = st;
+            this.callStateChangedAt = now;
+            if (st === 0 && prev > 0) {
+                this.callEndedAt = now;
+                this._stopCallPoll();
+            } else if (st > 0) {
+                this.callEndedAt = 0;
+                this._startCallPoll(applyCallState);
+            }
+            if (typeof this.onCallStateChange === 'function') {
+                try { this.onCallStateChange(st, prev); } catch (e) { /* ignore listener error */ }
+            }
+        };
+        this._stopCallPoll = () => {
+            if (this._callPollTimer) {
+                clearInterval(this._callPollTimer);
+                this._callPollTimer = null;
+            }
+            this._callPollNulls = 0;
+            this._callPollErrs = 0;
+            this._callPollInFlight = false;
+            this._callNeedsWakeSync = false;
+        };
+        this._probeCallStateOnce = (cb) => {
+            if (this.stopped || this.callState <= 0 || this.isSleeping() || this._callPollInFlight) return;
+            const px = this._callSub && this._callSub.proxy;
+            if (!px || typeof px.getValue !== 'function') return;
+            const reqGen = this._callGen;
+            this._callPollInFlight = true;
+            Promise.resolve(px.getValue('aggregatedCallState', 2000)).then((val) => {
+                this._callPollInFlight = false;
+                if (!this.stopped && !this.isSleeping() && this.callState > 0 && reqGen === this._callGen) {
+                    cb(val, true, reqGen);
                 }
-            },
-        });
+            }).catch(() => {
+                this._callPollInFlight = false;
+                if (this.stopped || this.isSleeping() || this.callState <= 0 || reqGen !== this._callGen) return;
+                this._callPollErrs++;
+                if (this._callPollErrs >= 3 && (Date.now() - this.callStateChangedAt > 15000)) {
+                    cb(0, true, reqGen);
+                }
+            });
+        };
+        this._onWakeCallSync = () => {
+            if (this._callNeedsWakeSync && !this.stopped && this.callState > 0 && !this.isSleeping()) {
+                this._callNeedsWakeSync = false;
+                this._probeCallStateOnce(applyCallState);
+            }
+        };
+        this._startCallPoll = (cb) => {
+            if (this._callPollTimer || this.stopped) return;
+            this._callPollTimer = setInterval(() => {
+                if (this.stopped || this.callState <= 0) { this._stopCallPoll(); return; }
+                if (this.isSleeping()) { this._callNeedsWakeSync = true; return; }
+                this._probeCallStateOnce(cb);
+            }, 5000);
+            if (this._callPollTimer && typeof this._callPollTimer.unref === 'function') this._callPollTimer.unref();
+        };
+
+        try {
+            if (this.ctx.signals && typeof this.ctx.signals.watch === 'function') {
+                const cSub = this.ctx.signals.watch(
+                    'de.bmw.infotainment.connectivity.telephony.ConnectivityAggregator',
+                    '1',
+                    { aggregatedCallState: (v) => applyCallState(v, false) },
+                    this.log
+                );
+                if (cSub && typeof cSub.then === 'function') {
+                    cSub.then((r) => {
+                        if (!r) return;
+                        if (this.stopped) {
+                            closeSub(r);
+                            return;
+                        }
+                        this._callSub = r;
+                        this.subs.push(r);
+                    }).catch(() => {});
+                } else if (cSub) {
+                    this._callSub = cSub;
+                    this.subs.push(cSub);
+                }
+            }
+        } catch (e) {
+            this.log.warn('watch ConnectivityAggregator: ' + (e.message || e));
+        }
 
         watchInst('de.bmw.infotainment.hmi.hmicontext.HMIContext', 'HMI_CID', {
             currentDisplayLanguage: (v) => {
@@ -2752,7 +2864,7 @@ class SignalHub {
         const wantConsumption = (enabled && wantPanel && s.widgetTrip !== false) || forceAll;
         const wantIceReason = (enabled && veh !== 'ice' && (
             (wantPanel && s.widgetTrip !== false) ||
-            (s.iceChargeBar !== false && ((wantCluster && (s.brakeIndicator || 'bar_num') !== 'off') || (wantHud && anyHudBrake)))
+            (s.iceChargeBar !== false && ((wantCluster && (s.brakeIndicator || 'off') !== 'off') || (wantHud && anyHudBrake)))
         )) || forceAll;
 
         this._demand = {
@@ -2762,7 +2874,7 @@ class SignalHub {
             nav: wantNav,
             effReason: wantIceReason,
             consumption: wantConsumption,
-            brakeUds: (enabled && ((wantCluster && (s.brakeIndicator || 'bar_num') !== 'off') || (wantHud && anyHudBrake))) || forceAll,
+            brakeUds: (enabled && ((wantCluster && (s.brakeIndicator || 'off') !== 'off') || (wantHud && anyHudBrake))) || forceAll,
             hvUds: (enabled && veh !== 'ice') || forceAll,
             v12Uds: (enabled && (smartAlerts || (wantPanel && (s.widgetTrip !== false || Boolean(s.widgetTpms))) || (wantCluster && (crMode === 'auto' || crMode === 'v12')))) || forceAll,
             gbxUds: (enabled && (smartAlerts || (wantPanel && (s.widgetTrip !== false || Boolean(s.widgetTpms))) || (wantCluster && (clMode === 'oil_gbx' || crMode === 'gbx')))) || forceAll,
@@ -3459,7 +3571,7 @@ class SignalHub {
                     this.dsc.probed = false;
                     await probeDscOnce();
                     const v12Val = await this.readers.dme.value('v12', dmeCfg.v12 || []);
-                    if (typeof v12Val === 'number') this.live.v12 = v12Val;
+                    if (typeof v12Val === 'number') { this.live.v12 = v12Val; this.live.v12AtMs = Date.now(); }
                     if (!link.silent(egsCfg.ecu || 24)) {
                         const gbVal = await this.readers.egs.value('gearboxOil', egsCfg.gearboxOil || []);
                         if (typeof gbVal === 'number') {
@@ -3548,7 +3660,7 @@ class SignalHub {
             const wantSmeFast = this._demand.hvUds && !(this.ipc.active && typeof this.ipc.kw === 'number') && !checkSmeSilence();
             const rpmFast = this.live.rpm || 0;
             const injLiveFast = this.live.injVolumeT && (Date.now() - this.live.injVolumeT) < 3000;
-            const wantDmeFast = (fastTick % 2 === 0) && rpmFast >= 350 && !injLiveFast && !link.silent(dmeCfg.ecu || 18);
+            const wantDmeFast = (!wantSmeFast || (fastTick % 2 === 0)) && rpmFast >= 350 && !injLiveFast && !link.silent(dmeCfg.ecu || 18);
             if (!wantSmeFast && !wantDmeFast) return;
             fastBusy = true;
             try {
@@ -3618,7 +3730,7 @@ class SignalHub {
                     if (!link.silent(dmeCfg.ecu || 18)) {
                         await exclusive(async () => {
                             const v12Val = await this.readers.dme.value('v12', dmeCfg.v12 || []);
-                            if (typeof v12Val === 'number') this.live.v12 = v12Val;
+                            if (typeof v12Val === 'number') { this.live.v12 = v12Val; this.live.v12AtMs = Date.now(); }
                         }, false);
                     }
                 }
@@ -3824,6 +3936,7 @@ class SignalHub {
             boostBar: l.boostBar !== undefined ? l.boostBar : null,
             dmeFuelLh: l.dmeFuelLh !== undefined ? l.dmeFuelLh : null,
             injVolumeRaw: l.injVolumeRaw !== undefined ? l.injVolumeRaw : null,
+            injVolumeT: l.injVolumeT || 0,
             bcFuelLPer100km: l.bcFuelLPer100km !== undefined ? l.bcFuelLPer100km : null,
             avgFuelL100: l.rlAvgFuelL100 !== undefined ? l.rlAvgFuelL100 : (l.bcFuelLPer100km !== undefined ? l.bcFuelLPer100km : null),
             avgEvKmPerKwh: l.rlAvgEvKmPerKwh !== undefined ? l.rlAvgEvKmPerKwh : (l.bcEvKmPerKwh !== undefined ? l.bcEvKmPerKwh : null),
@@ -3892,7 +4005,9 @@ class SignalHub {
                     ? l.gearboxOilBdsC
                     : (l.gearboxOilEgsC !== undefined ? l.gearboxOilEgsC : (l.gearboxOilC !== undefined ? l.gearboxOilC : null))),
             v12: l.v12 !== undefined ? l.v12 : null,
+            v12AtMs: l.v12AtMs || 0,
             soc12: l.soc12 !== undefined ? l.soc12 : null,
+            soc12AtMs: l.soc12AtMs || 0,
             rawSoc12: l.rawSoc12 !== undefined ? l.rawSoc12 : null,
             leadVehicle: this.leadTracker.snapshot(speedKmh, now),
             iatC: l.iatC !== undefined ? l.iatC : null,
@@ -3917,6 +4032,11 @@ class SignalHub {
             clearInterval(this.probe.timer);
             this.probe.timer = null;
         }
+        if (this._callPollTimer) {
+            clearInterval(this._callPollTimer);
+            this._callPollTimer = null;
+        }
+        this._callSub = null;
         this.navTracker.stop();
         this.mediaTracker.stop();
         this._navActive = false;

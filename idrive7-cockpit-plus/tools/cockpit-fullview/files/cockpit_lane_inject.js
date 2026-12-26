@@ -5,8 +5,7 @@
 // Clean-room on-demand BMW OEM native lane injector for Amap (AutoNavi).
 // Runs as User=cia_13002 (CarPlay UID) so BMW's ProjectedModeGuiding service
 // accepts lane guidance updates when the user explicitly selects OEM lane mode.
-// Dormant (0% CPU, zero SOME/IP calls) unless control.json sets
-// laneOutputMode="oem" AND state.json reports app="amap" with valid lanes.
+// Explicit diagnostic sessions may also observe lane fields without injection.
 // Strict Node 8.16.2 / ES2017, zero external dependencies, zero BMW schema shipped.
 'use strict';
 
@@ -194,6 +193,9 @@ function blankLane(lane) {
 function buildLaneStruct(laneSchema, parsedLanes, uid) {
     const base = zeroValue(laneSchema);
     if (!laneSchema || laneSchema.t !== 'Struct' || !Array.isArray(laneSchema.e)) return null;
+    // No ego localization in the visual lane row. Test unknown (0xff)
+    // only on byte indices, including the empty row sent on shutdown.
+    if (laneSchema.e.some(m => m.n === 'carPositionLaneIndex' && m.t === 'UInt8')) base.carPositionLaneIndex = 255;
     const rowsField = laneSchema.e.filter((m) => m.n === 'rows')[0];
     if (!rowsField || rowsField.t !== 'ArrayD' || !rowsField.e) return null;
     if (!Array.isArray(parsedLanes) || !parsedLanes.length) {
@@ -231,6 +233,8 @@ function buildLaneStruct(laneSchema, parsedLanes, uid) {
         }
         for (const pl of parsedLanes) {
             if (fDir && !supportsEnum(fDir, pl.follows[0] || 'NONE')) return null;
+            // A single-direction schema cannot preserve two recommended branches.
+            if (!fDirs && pl.follows.length > 1) return null;
             if (fDirs && !fits(fDirs, pl.follows)) return null;
             if (fOthers ? !fits(fOthers, pl.others) : pl.others.length) return null;
         }
@@ -248,7 +252,8 @@ function buildLaneStruct(laneSchema, parsedLanes, uid) {
     }
 
     const recField = rowFields.filter((m) => m.n === 'recommendedCarPositionLaneIndex' || m.n === 'recommendedLaneIndex')[0];
-    if (recField) {
+    if (recField && recField.t === 'UInt8') row[recField.n] = 255;
+    else if (recField) {
         let recIdx = -1;
         for (let i = 0; i < parsedLanes.length; i++) {
             if (parsedLanes[i].hi && parsedLanes[i].follows.length) { recIdx = i; break; }
@@ -295,20 +300,153 @@ function buildLanePayload(endpoint, parsedLanes, uid) {
 }
 
 // Coalesce gateway clears. A stream of empty rows cannot flood the bus.
-function reassertDelay(ageMs) {
-    return Math.max(0, 250 - Math.max(0, ageMs));
+// The PMG setter completion and its field notification are independent.
+// Only a matching, nonempty notification proves the row was echoed.
+function applyLaneRange(value, ctrl, now) {
+    const r = ctrl && ctrl.laneRange;
+    const row = value && value.rows && value.rows.length === 1 && value.rows[0];
+    if (!row || !r || !Number.isFinite(ctrl.ts) || now < ctrl.ts || now - ctrl.ts > 1500 ||
+        r.epoch !== ctrl.laneEpoch || typeof row.distanceToDestination !== 'number' ||
+        typeof row.length !== 'number' || !Number.isSafeInteger(r.total) || !Number.isSafeInteger(r.span) ||
+        r.span <= 0 || r.total < r.span || r.total > 1000000 || r.span > 65535) return;
+    row.distanceToDestination = r.total;
+    row.length = r.span;
+}
+
+function laneRecovery() {
+    const WINDOW_MS = 10000;
+    const WINDOW_BACKOFF = 24;
+    const WINDOW_LIMIT = 32;
+    let sentAt = null, echoedAt = null, emptyAt = null, previousClear = null;
+    let failures = 0, retry = false, writeErrors = 0, repairAt = null;
+    let fast = false, fastAt = null, burst = 0;
+    let repairTimes = [], windowExhausted = false;
+    const stats = { fastRepairs: 0, backoffs: 0, windowBackoffs: 0, readClears: 0, clears: 0, echoes: 0, restores: 0, missed: 0, writesFailed: 0 };
+    function pruneWindow(now) {
+        if (!repairTimes.length) return;
+        const cutoff = now - WINDOW_MS;
+        let keep = 0;
+        while (keep < repairTimes.length && repairTimes[keep] <= cutoff) keep++;
+        if (keep > 0) repairTimes = repairTimes.slice(keep);
+    }
+    return {
+        stats,
+        sent(now, restoring) {
+            repairAt = restoring ? emptyAt : null;
+            if (restoring) {
+                pruneWindow(now);
+                repairTimes.push(now);
+                if (repairTimes.length >= WINDOW_LIMIT) windowExhausted = true;
+            }
+            if (restoring && fast) {
+                if (!burst) fastAt = now;
+                burst++; stats.fastRepairs++;
+            }
+            if (!restoring) { failures = 0; fastAt = null; burst = 0; repairTimes = []; windowExhausted = false; }
+            fast = false;
+            delete stats.echoMs;
+            if (restoring && emptyAt !== null) {
+                stats.restores++;
+                stats.dispatchMs = Math.max(0, now - emptyAt);
+            }
+            sentAt = now;
+            echoedAt = emptyAt = null;
+            retry = restoring;
+        },
+        result(ok, now) {
+            if (sentAt === null) return;
+            stats.setterMs = Math.max(0, now - sentAt);
+            if (ok) writeErrors = 0;
+            else { stats.writesFailed++; writeErrors++; }
+        },
+        empty(now, readback) {
+            if (sentAt === null || emptyAt !== null) return false;
+            stats.clears++;
+            if (readback) stats.readClears++;
+            const clearGap = previousClear !== null ? Math.max(0, now - previousClear) : null;
+            if (clearGap !== null) stats.periodMs = clearGap;
+            previousClear = emptyAt = now;
+            if (fastAt !== null && now - fastAt >= 500) burst = 0;
+            pruneWindow(now);
+            const windowHot = repairTimes.length >= WINDOW_BACKOFF;
+            if (repairTimes.length >= WINDOW_LIMIT) windowExhausted = true;
+            // CarPlay iAP2 gateway emits paired clears (17-80ms apart) every ~1s, and a slow
+            // setter can leave holdMs around 150-180ms. Reset failures once echoed >= 120ms,
+            // and do not let a confirmed paired clear exhaust into permanent gateway_fallback,
+            // while still bounding continuous high-frequency loops via the 10s sliding window.
+            const pairedEchoed = !readback && echoedAt !== null && clearGap !== null && clearGap <= 90 && burst < 3;
+            if (echoedAt !== null && now - echoedAt >= 120) failures = 0;
+            else if (pairedEchoed) { failures = Math.min(failures + 1, 2); stats.missed++; }
+            else if (retry) { failures++; stats.missed++; }
+            fast = !windowHot && (retry || pairedEchoed) && failures > 0 && failures <= 2 && echoedAt !== null &&
+                !readback && burst < 3;
+            if (windowHot) stats.windowBackoffs++;
+            else if (failures && !fast) stats.backoffs++;
+            stats.holdMs = echoedAt === null ? null : Math.max(0, now - echoedAt);
+            return true;
+        },
+        echo(now) {
+            if (sentAt === null) return;
+            if (emptyAt !== null) failures = 0; // late echo cancelled a pending repair
+            if (echoedAt === null || emptyAt !== null) {
+                echoedAt = now;
+                stats.echoes++;
+                stats.echoMs = Math.max(0, now - sentAt);
+                if (repairAt !== null) stats.repairMs = Math.max(0, now - repairAt);
+            }
+            emptyAt = null;
+        },
+        unconfirmed(now) {
+            return sentAt !== null && echoedAt === null && emptyAt === null && now - sentAt >= 300;
+        },
+        delay(now) {
+            if (emptyAt === null) return null;
+            pruneWindow(now);
+            // Restore normal spaced clears immediately.
+            // Bound rapid clear/write loops, including callbacks inside setValue.
+            const floor = repairTimes.length >= WINDOW_BACKOFF
+                ? 480
+                : (fast ? (failures === 1 ? 32 : 64) : Math.min(480, 120 * (1 << Math.min(failures, 2))));
+            return Math.max(0, floor - Math.max(0, now - sentAt));
+        },
+        exhausted() { return failures >= 3 || writeErrors >= 3 || windowExhausted; },
+        forget() { fast = false; burst = 0; fastAt = null; sentAt = echoedAt = emptyAt = previousClear = null; failures = 0; retry = false; repairTimes = []; windowExhausted = false; },
+    };
 }
 
 function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
     const epoch = ctrl && ctrl.laneEpoch || 0;
     const changed = state.laneEpoch !== undefined && state.laneEpoch !== epoch;
     state.laneEpoch = epoch;
-    if (changed) {
+    const screenSeq = (ctrl && ctrl.screenSeq) || 0;
+    if (state.screenSeq !== screenSeq) {
+        state.pendingKey = '';
+        state.pendingCount = 0;
+        state.recovering = false;
+        state.screenSeq = screenSeq;
+    }
+    const now = (opts && typeof opts.now === 'number') ? opts.now : Date.now();
+    const oemWanted = Boolean(ctrl && ctrl.active && ctrl.needLane !== false && ctrl.laneOutputMode === 'oem');
+    if (!ctrl || !ctrl.active || ctrl.laneOutputMode !== 'oem') {
+        state.cutoutOnly = false;
+        state.fallbackUntilMs = 0;
         state.pendingKey = '';
         state.recovering = false;
+    } else if (changed) {
+        // Hold gateway_fallback for 15s across transient epoch bumps to prevent OEM <-> cutout flapping
+        if (!state.fallbackUntilMs || now >= state.fallbackUntilMs) {
+            state.cutoutOnly = false;
+            state.fallbackUntilMs = 0;
+        }
+        state.pendingKey = '';
+        state.recovering = false;
+    } else if (state.cutoutOnly && state.fallbackUntilMs && now >= state.fallbackUntilMs) {
+        state.cutoutOnly = false;
+        state.fallbackUntilMs = 0;
     }
-    const oemWanted = Boolean(ctrl && ctrl.active && ctrl.needLane !== false && ctrl.laneOutputMode === 'oem');
     if (foreignActive) {
+        state.cutoutOnly = false;
+        state.fallbackUntilMs = 0;
         state.recovering = false;
         state.pendingKey = '';
         state.pendingCount = 0;
@@ -323,12 +461,17 @@ function decideLaneAction(state, ctrl, visionState, foreignActive, opts) {
     const hasLanes = Boolean(vLane && vLane.active && Array.isArray(vLane.lanes) && vLane.lanes.length > 0);
     const forceReassert = Boolean(opts && opts.forceReassert);
 
-    const sameTurn = Boolean(visionState && (visionState.laneEpoch || 0) === epoch);
-    const current = oemWanted && sameTurn && isAmap && vLane && vLane.active;
+    const sameTurn = Boolean(visionState && (visionState.laneEpoch || 0) === epoch &&
+        (visionState.screenSeq === undefined || visionState.screenSeq === screenSeq));
+    if (!changed && sameTurn && oemWanted && opts && opts.exhausted) {
+        if (!state.cutoutOnly) state.fallbackUntilMs = now + 15000;
+        state.cutoutOnly = true;
+    }
+    const current = !state.cutoutOnly && oemWanted && sameTurn && isAmap && vLane && vLane.active;
     if (!current) state.recovering = false;
     else if (!hasLanes) state.recovering = true;
     if (current && hasLanes && !(changed && state.injected)) {
-        const key = JSON.stringify(vLane.lanes);
+        const key = (opts && opts.wireKey) || JSON.stringify(vLane.lanes);
         if (state.injected && key === state.lastKey) {
             state.pendingKey = '';
             state.pendingCount = 0;
@@ -405,11 +548,12 @@ function connectSomeipProxy(someipMod, schema, instanceName) {
     });
 }
 
-function sendLanesToProxy(pmgProxy, endpoint, parsedLanes, uid) {
+function sendLanesToProxy(pmgProxy, endpoint, parsedLanes, uid, onPayload) {
     if (!pmgProxy || !endpoint) return Promise.resolve({ ok: false, error: 'not_ready' });
     try {
         const payload = buildLanePayload(endpoint, parsedLanes, uid);
         if (!payload) return Promise.resolve({ ok: false, error: 'unsupported_lane_schema' });
+        if (onPayload) onPayload(payload);
         if (endpoint.kind === 'setter') {
             if (typeof pmgProxy.setValue === 'function') {
                 return Promise.resolve(pmgProxy.setValue(endpoint.name, payload, 2000))
@@ -433,32 +577,128 @@ function sendLanesToProxy(pmgProxy, endpoint, parsedLanes, uid) {
     return Promise.resolve({ ok: false, error: 'no_transport_fn' });
 }
 
+function wantsInjection(c) {
+    return Boolean(c && c.active && c.needLane !== false && c.laneOutputMode === 'oem');
+}
+
+function traceSession(c) {
+    return c && /^[a-f0-9]{16}$/.test(c.laneTrace) ? c.laneTrace : '';
+}
+
+// One bounded journal shared across worker restarts. Only decoded lane structures
+// and numeric/enum guidance metadata are recorded, never routes or descriptions.
+function laneJournal(dir) {
+    const file = path.join(dir, 'lane_protocol.jsonl');
+    let session = '', mode = '', epoch = 0, pending = '', index = 0;
+    function flush() {
+        if (!pending) return;
+        const lines = pending;
+        pending = '';
+        try {
+            if (fs.existsSync(file) && fs.lstatSync(file).size + Buffer.byteLength(lines) > 1024 * 1024)
+                fs.renameSync(file, file + '.1');
+            fs.appendFileSync(file, lines, { mode: 0o644, flag: fs.constants.O_WRONLY |
+                fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW });
+        } catch (e) { /* diagnostics must not interfere with writes */ }
+    }
+    function event(kind, data) {
+        if (!session) return;
+        try {
+            const t = process.hrtime();
+            const entry = { ts: Date.now(), monoUs: t[0] * 1e6 + Math.floor(t[1] / 1000),
+                session, mode, epoch, index: ++index, kind, data };
+            let line = JSON.stringify(entry);
+            if (line.length > 32768) {
+                entry.data = { oversized: true };
+                line = JSON.stringify(entry);
+            }
+            pending += line + '\n';
+            if (pending.length >= 16384) flush();
+        } catch (e) { /* malformed optional field */ }
+    }
+    function sync(ctrl) {
+        flush();
+        const next = traceSession(ctrl);
+        const nextMode = wantsInjection(ctrl) ? 'inject' : 'observe';
+        const changed = session !== next || mode !== nextMode;
+        session = next;
+        mode = nextMode;
+        epoch = ctrl && ctrl.laneEpoch || 0;
+        if (changed) event('start', { output: ctrl && ctrl.laneOutputMode });
+        return changed;
+    }
+    return { sync, event, flush, active: () => !!session };
+}
+
 function runWorker(shmDir) {
     const dir = shmDir || DEFAULT_SHM_DIR;
     const state = { injected: false, lastKey: '', pendingKey: '', pendingCount: 0, uid: 100 };
-    let pmgProxy = null;
+    const journal = laneJournal(dir);
+    let pmgProxy = null, guideProxy = null, guideBound = false;
+    let snapshotDue = false, activeSession = '';
+    function observeGuidance() {
+        if (!guideProxy || guideBound || !journal.active()) return;
+        guideBound = true;
+        ['currentLaneGuiding', 'nextIntersection', 'conclusiveDart', 'guidingProvider'].forEach(name => {
+            if (!cachedGSchema.fields[name]) return;
+            const receive = value => {
+                if (!journal.active()) return;
+                let data = value;
+                if (name === 'nextIntersection') {
+                    const d = value && value.distance;
+                    data = { rawDistance: d && d.rawDistance, unit: d && d.unit };
+                } else if (name === 'conclusiveDart') {
+                    // Keep maneuver changes without street names, coordinates or icon URLs.
+                    const values = [];
+                    function visit(obj, depth) {
+                        if (!obj || typeof obj !== 'object' || depth > 5 || values.length >= 12) return;
+                        Object.keys(obj).forEach(key => {
+                            const v = obj[key];
+                            if (/^(direction|rawDistance|distanceToDestination|combinedManeuverType)$/.test(key) &&
+                                (typeof v === 'number' || (typeof v === 'string' && /^[A-Z0-9_]{1,48}$/.test(v))))
+                                values.push([key,v]);
+                            else if (depth < 5 && !Array.isArray(v)) visit(v,depth+1);
+                        });
+                    }
+                    visit(value,0);
+                    data = values;
+                }
+                journal.event('guidance.' + name, data);
+            };
+            try {
+                const sub = guideProxy.subscribe ? guideProxy.subscribe({ name, onReceive: receive }) :
+                    guideProxy.subscribeField(name, receive);
+                Promise.resolve(sub).catch(() => journal.event('subscribe_error', name));
+            } catch (e) { journal.event('subscribe_error', name); }
+        });
+    }
     let endpoint = null;
     let someipReady = false;
     let initPending = false;
     let oemConfirmed = false;
     let foreignBmw = false;
     let foreignLanes = false;
-    let needsReassert = false;
+    let recovery = laneRecovery();
+    let writing = false;
     let lastReason = 'startup';
     let lastSentUid = 0;
-    let echoedUid = 0;
-    let lastSelfSendAt = 0;
+    let laneIndices = null;
+    let verifyField = null, verifiedSeq = -1, reading = false, fieldRevision = 0;
     let lastError = '';
     let schemaHints = '';
 
+    let lastPublished = '';
     function publishStatus(mode, laneCount) {
+        lastPublished = mode;
         writeStatusAtomic(dir, {
             active: Boolean(oemConfirmed && state.injected && someipReady && endpoint),
             mode: mode || 'idle',
             endpoint: endpoint ? (endpoint.kind + ':' + endpoint.name) : 'none',
             laneCount: laneCount || 0,
             lastError,
-            schemaHints, reason: lastReason, uid: state.uid, sequence: sendSeq, laneEpoch: state.laneEpoch || 0,
+            indices: state.injected ? laneIndices : null,
+            recovery: recovery.stats, fallback: Boolean(state.cutoutOnly),
+            schemaHints, reason: lastReason, uid: state.uid, sequence: sendSeq, laneEpoch: state.laneEpoch || 0, screenSeq: state.screenSeq || 0,
             ts: Date.now(),
         });
     }
@@ -482,7 +722,7 @@ function runWorker(shmDir) {
                 schemaLoaded = true;
             }
             endpoint = findLaneEndpoint(cachedPmgSchema);
-            if (!endpoint) {
+            if (!endpoint && !(cachedPmgSchema && cachedPmgSchema.fields.currentLaneGuiding && journal.active())) {
                 lastError = 'unsupported_schema';
                 publishStatus('unsupported', 0);
                 return;
@@ -503,50 +743,86 @@ function runWorker(shmDir) {
             connectSomeipProxy(someip, cachedPmgSchema, pmgInst).then((p) => {
                 if (stopped) return null;
                 pmgProxy = p;
-                const onLaneEv = (v) => {
-                    const hasRows = Boolean(v && Array.isArray(v.rows) && v.rows.length > 0);
+                const onLaneEv = (v, readback) => {
+                    if (!v || !Array.isArray(v.rows)) return;
+                    if (readback !== true) journal.event('pmg.notify', v);
+                    if (stopped) {
+                        // A foreign takeover during shutdown cancels the queued clear.
+                        if (v.rows.length !== 1 || !v.rows[0] || Number(v.rows[0].uid) !== lastSentUid) foreignLanes = true;
+                        return;
+                    }
+                    fieldRevision++;
                     const nowEv = Date.now();
-                    if (!hasRows) {
-                        if (!v || !Array.isArray(v.rows)) return;
+                    if (!v.rows.length) {
                         foreignLanes = false;
-                        echoedUid = 0;
-                        if (!needsReassert && state.injected && oemConfirmed && !foreignBmw) {
-                            needsReassert = true;
-                            scheduleTick(reassertDelay(nowEv - lastSelfSendAt));
+                        if (!state.injected || foreignBmw) return;
+                        if (!recovery.empty(nowEv, readback === true) || writing) return;
+                        const wait = recovery.delay(nowEv);
+                        if (wait > 0) scheduleTick(wait);
+                        else {
+                            // Recheck live epoch, ownership and vision before restoring.
+                            if (timer) clearTimeout(timer);
+                            pollOnce();
                         }
+                        return;
+                    }
+                    const row = v.rows[0];
+                    foreignLanes = !state.injected || v.rows.length !== 1 || !row ||
+                        Number(row.uid) !== lastSentUid;
+                    if (foreignLanes) {
+                        recovery.forget();
+                        scheduleTick(0);
                     } else {
-                        const rowUid = Number(v.rows[0] && v.rows[0].uid);
-                        if (!state.injected || !isFinite(rowUid) || rowUid !== lastSentUid) {
-                            foreignLanes = true;
-                            needsReassert = false;
-                        } else {
-                            echoedUid = rowUid;
-                            needsReassert = false;
-                        }
+                        recovery.echo(nowEv);
                     }
                 };
                 try {
-                    if (typeof pmgProxy.subscribe === 'function') {
-                        pmgProxy.subscribe({ name: 'currentLaneGuiding', onReceive: onLaneEv });
-                    } else if (typeof pmgProxy.subscribeField === 'function') {
+                    const sub = typeof pmgProxy.subscribe === 'function' ?
+                        pmgProxy.subscribe({ name: 'currentLaneGuiding', onReceive: onLaneEv }) :
                         pmgProxy.subscribeField('currentLaneGuiding', onLaneEv);
-                    }
-                } catch (e) { /* optional */ }
+                    Promise.resolve(sub).catch(() => journal.event('subscribe_error', 'pmg'));
+                } catch (e) { journal.event('subscribe_error', 'pmg'); }
+                // Some PMG variants do not notify the writer. A single readback
+                // after silence replaces periodic speculative setter calls.
+                const field = cachedPmgSchema.fields && cachedPmgSchema.fields.currentLaneGuiding;
+                if (field && field.getter && endpoint && endpoint.name === 'currentLaneGuiding' &&
+                    typeof pmgProxy.getValue === 'function') {
+                    verifyField = () => {
+                        const revision = fieldRevision, seq = sendSeq, current = recovery;
+                        verifiedSeq = seq;
+                        reading = true;
+                        current.stats.reads = (current.stats.reads || 0) + 1;
+                        Promise.resolve().then(() => pmgProxy.getValue('currentLaneGuiding', 1000)).then(v => {
+                            reading = false;
+                            journal.event('pmg.verify', { seq, value: v });
+                            if (stopped || seq !== sendSeq || current !== recovery ||
+                                revision !== fieldRevision || foreignBmw || foreignLanes) return;
+                            onLaneEv(v, true);
+                        }, () => {
+                            reading = false;
+                            journal.event('pmg.verify_error', { seq });
+                            current.stats.readErrors = (current.stats.readErrors || 0) + 1;
+                        });
+                    };
+                }
                 if (cachedGSchema) {
                     const gInstKeys = cachedGSchema.instances && typeof cachedGSchema.instances === 'object'
                         ? Object.keys(cachedGSchema.instances) : [];
                     const gInst = gInstKeys.length ? gInstKeys[0] : 'Main_Instance';
                     return connectSomeipProxy(someip, cachedGSchema, gInst).then((gp) => {
                         if (stopped || !gp) return;
+                        guideProxy = gp;
+                        observeGuidance();
                         const onGuideEv = (v) => {
+                            journal.event('guidance.state', v);
                             foreignBmw = (v === 'ACTIVE' || v === 'CALCULATING_ROUTE' || v === 2);
+                            if (foreignBmw) { recovery.forget(); scheduleTick(0); }
                         };
-                        if (typeof gp.subscribe === 'function') {
-                            gp.subscribe({ name: 'guidanceState', onReceive: onGuideEv });
-                        } else if (typeof gp.subscribeField === 'function') {
+                        const subscription = typeof gp.subscribe === 'function' ?
+                            gp.subscribe({ name: 'guidanceState', onReceive: onGuideEv }) :
                             gp.subscribeField('guidanceState', onGuideEv);
-                        }
-                    }).catch(() => { /* optional */ });
+                        Promise.resolve(subscription).catch(() => journal.event('subscribe_error', 'guidanceState'));
+                    }).catch(() => { journal.event('subscribe_error', 'guidance'); });
                 }
                 return null;
             }).then(() => {
@@ -576,22 +852,34 @@ function runWorker(shmDir) {
         }
     }
 
-    function sendLanes(lanes, uid) {
+    function sendLanes(lanes, uid, ctrl) {
         if (!someipReady || !pmgProxy || !endpoint) return Promise.resolve({ ok: false, error: 'not_ready' });
-        lastSelfSendAt = Date.now();
-        return sendLanesToProxy(pmgProxy, endpoint, lanes, uid);
+        const seq = sendSeq, session = activeSession, trace = journal.active();
+        return sendLanesToProxy(pmgProxy, endpoint, lanes, uid, value => {
+            // Attach live distances only at dispatch. Never churn the UID or
+            // wireKey on every metre, or apply a range to an empty setter.
+            applyLaneRange(value, ctrl, Date.now());
+            if (trace) journal.event('pmg.write', { seq, reason: stopped ? 'shutdown' : lastReason, value });
+        }).then(result => {
+            if (trace && session === activeSession) journal.event('pmg.result', { seq, ok: result.ok });
+            return result;
+        });
     }
 
     let lastStatusWriteAt = 0;
     let lastLaneCount = 0;
     let sendSeq = 0;
     let stopped = false;
-    let timer = null;
+    let timer = null, timerDue = 0;
+    let pendingWrite = Promise.resolve();
     publishStatus('idle', 0);
 
     function scheduleTick(ms) {
         if (stopped) return;
+        const due = Date.now() + ms;
+        if (timer && timerDue <= due) return;
         if (timer) clearTimeout(timer);
+        timerDue = due;
         timer = setTimeout(pollOnce, ms);
     }
 
@@ -599,39 +887,84 @@ function runWorker(shmDir) {
         timer = null;
         if (stopped) return;
         const ctrl = readJsonSafe(path.join(dir, 'control.json'), 15000);
-        if (!ctrl || !ctrl.active || ctrl.needLane === false || ctrl.laneOutputMode !== 'oem') {
+        const inject = wantsInjection(ctrl);
+        if (!inject && (!traceSession(ctrl) || state.injected || writing || state.pendingKey)) {
             shutdown();
             return;
         }
+        activeSession = ctrl.laneTrace;
+        if (journal.sync(ctrl)) snapshotDue = journal.active();
         initSomeipIfNeeded();
-        if (!someipReady || !endpoint) {
+        if (someipReady && journal.active()) {
+            observeGuidance();
+            if (snapshotDue) {
+                snapshotDue = false;
+                const field = cachedPmgSchema.fields.currentLaneGuiding;
+                if (field && field.getter && typeof pmgProxy.getValue === 'function') {
+                    // Diagnostic snapshots never feed recovery or alter ownership.
+                    const session = ctrl.laneTrace;
+                    Promise.resolve().then(() => pmgProxy.getValue('currentLaneGuiding', 1000))
+                        .then(value => { if (!stopped && session === activeSession) journal.event('pmg.snapshot', value); },
+                            () => journal.event('pmg.snapshot_error'));
+                }
+            }
+        }
+        if (!inject || !someipReady || !endpoint) {
             scheduleTick(500);
             return;
         }
         const vst = readJsonSafe(path.join(dir, 'state.json'), 3000);
         const foreign = foreignBmw || foreignLanes;
         const now = Date.now();
-        const keepAliveDue = Boolean(state.injected && oemConfirmed && echoedUid !== lastSentUid && !foreign && (now - lastSelfSendAt >= 1500));
+        // Keep active writes serialized. A foreign owner always takes priority.
+        if (writing && !foreign) { scheduleTick(100); return; }
+        if (state.laneEpoch !== (ctrl.laneEpoch || 0)) recovery = laneRecovery();
+        const delay = recovery.delay(now);
         // If a vehicle cannot represent a blank, retract any previous row
         // and leave the independently verified CID cutout visible.
-        if (vst && vst.lane && vst.lane.active && Array.isArray(vst.lane.lanes) &&
-            vst.lane.lanes.length && !buildLanePayload(endpoint, vst.lane.lanes, state.uid)) {
-            vst.lane.lanes = [];
-            lastError = 'unsupported_lane_schema';
+        let wireKey, body;
+        if (lastError === 'unsupported_lane_schema') lastError = '';
+        if (vst && vst.lane && vst.lane.active && Array.isArray(vst.lane.lanes) && vst.lane.lanes.length) {
+            // Ignore vision-only metadata when comparing the actual PMG row.
+            body = buildLanePayload(endpoint, vst.lane.lanes, 0);
+            if (body) wireKey = JSON.stringify(body);
+            else {
+                vst.lane.lanes = [];
+                lastError = 'unsupported_lane_schema';
+            }
         }
-        const dec = decideLaneAction(state, ctrl, vst, foreign, { forceReassert: Boolean(needsReassert || keepAliveDue) });
+        const dec = decideLaneAction(state, ctrl, vst, foreign, {
+            now: Date.now(), wireKey, forceReassert: delay === 0, exhausted: delay === 0 && recovery.exhausted(),
+        });
+        const waiting = !state.injected && state.pendingKey;
+        const diagnostic = foreign ? 'native_owner' : state.cutoutOnly ?
+            (lastReason === 'write_fallback' ? 'write_fallback' : 'gateway_fallback') :
+            vst && vst.lane && vst.lane.active && !wireKey ?
+                (lastError === 'unsupported_lane_schema' ? 'unsupported_lane_schema' : 'cutout_only') :
+                waiting ? 'confirming' : '';
         if (dec.action !== 'noop') {
-            lastReason = dec.reassert ? (needsReassert ? 'gateway_clear' : 'keepalive') :
+            lastReason = state.cutoutOnly && dec.action === 'clear' ? 'gateway_fallback' :
+                dec.reassert ? 'gateway_clear' :
                 (dec.action === 'clear' ? (vst ? 'lane_absent' : 'vision_stale') : dec.action);
-            needsReassert = false;
         }
+        if (diagnostic) lastReason = diagnostic;
         if (dec.action === 'send') {
             lastSentUid = dec.uid;
+            const row = body.rows && body.rows[0];
+            laneIndices = row ? {
+                carPositionLaneIndex: body.carPositionLaneIndex,
+                recommendedLaneIndex: row.recommendedCarPositionLaneIndex === undefined ?
+                    row.recommendedLaneIndex : row.recommendedCarPositionLaneIndex,
+            } : null;
             const seq = ++sendSeq;
             const laneCount = dec.lanes.length;
-            // Only publish active=true AFTER SOME/IP write actually succeeds so HUD never goes blank!
-            sendLanes(dec.lanes, dec.uid).then((res) => {
-                if (stopped || seq !== sendSeq) return;
+            writing = true;
+            recovery.sent(Date.now(), !!dec.reassert);
+            // A PMG empty or echo may arrive before this promise resolves.
+            pendingWrite = sendLanes(dec.lanes, dec.uid, ctrl).then((res) => {
+                writing = false;
+                if (stopped || seq !== sendSeq || foreignBmw || foreignLanes) return;
+                recovery.result(res && res.ok, Date.now());
                 if (res && res.ok) {
                     oemConfirmed = true;
                     lastError = '';
@@ -639,6 +972,9 @@ function runWorker(shmDir) {
                     publishStatus('active', lastLaneCount);
                 } else {
                     oemConfirmed = false;
+                    recovery.forget();
+                    state.cutoutOnly = recovery.exhausted();
+                    if (state.cutoutOnly) lastReason = 'write_fallback';
                     state.injected = false;
                     state.lastKey = '';
                     lastLaneCount = 0;
@@ -646,24 +982,44 @@ function runWorker(shmDir) {
                     publishStatus('error', 0);
                 }
                 lastStatusWriteAt = Date.now();
+                const due = recovery.delay(lastStatusWriteAt);
+                if (due !== null) scheduleTick(due);
             });
         } else if (dec.action === 'clear') {
             sendSeq++;
             oemConfirmed = false;
-            sendLanes([], dec.uid);
+            // No redundant empty setter when PMG already cleared the row.
+            if (delay === null && !state.cutoutOnly) {
+                writing = true;
+                pendingWrite = sendLanes([], dec.uid).then(() => { writing = false; });
+            }
+            recovery.forget();
             lastLaneCount = 0;
             publishStatus('idle', 0);
             lastStatusWriteAt = now;
         } else if (dec.action === 'yield') {
+            recovery.forget();
+            if (!oemConfirmed && !writing && lastPublished === 'yielded' && now - lastStatusWriteAt < 3000) {
+                scheduleTick(300);
+                return;
+            }
             sendSeq++;
             oemConfirmed = false;
             publishStatus('yielded', 0);
+            lastStatusWriteAt = now;
+        } else if (!state.injected && !state.cutoutOnly && (diagnostic || lastPublished === 'confirming' ||
+            lastPublished === 'unsupported_lane_schema' || lastPublished === 'cutout_only') &&
+            lastPublished !== (diagnostic || 'idle')) {
+            if (!diagnostic) lastReason = 'lane_absent';
+            publishStatus(diagnostic || 'idle', 0);
             lastStatusWriteAt = now;
         } else if (oemConfirmed && state.injected && (now - lastStatusWriteAt >= 3000)) {
             publishStatus('active', lastLaneCount);
             lastStatusWriteAt = now;
         }
-        scheduleTick(300);
+        if (dec.action === 'noop' && state.injected && oemConfirmed && verifyField &&
+            verifiedSeq !== sendSeq && !reading && recovery.unconfirmed(now)) verifyField();
+        scheduleTick(delay !== null && delay > 0 ? Math.min(300, delay) : 300);
     }
     scheduleTick(100);
 
@@ -672,22 +1028,26 @@ function runWorker(shmDir) {
         stopped = true;
         if (timer) { clearTimeout(timer); timer = null; }
         oemConfirmed = false;
-        let clearPromise = Promise.resolve();
+        let clearPromise = pendingWrite;
         if (state.injected && !foreignBmw && !foreignLanes) {
             state.injected = false;
-            clearPromise = sendLanes([], ++state.uid);
+            clearPromise = pendingWrite.then(() => {
+                if (!foreignBmw && !foreignLanes) { ++sendSeq; return sendLanes([], ++state.uid); }
+            });
         }
         publishStatus('idle', 0);
-        const guard = setTimeout(() => { process.exit(0); }, 500);
+        journal.flush();
+        const guard = setTimeout(() => { journal.flush(); process.exit(0); }, 500);
         if (guard && typeof guard.unref === 'function') guard.unref();
-        clearPromise.then(() => { clearTimeout(guard); process.exit(0); }, () => { clearTimeout(guard); process.exit(0); });
+        const finish = () => { journal.flush(); clearTimeout(guard); process.exit(0); };
+        clearPromise.then(finish, finish);
     }
     process.on('SIGTERM', shutdown);
     process.on('SIGINT', shutdown);
 }
 
 // Zero-polling dormant supervisor: uses kernel fs.watch (0 timers, 0 SOME/IP connections when idle/parked)
-// and spawns the SOME/IP worker child ONLY when control.json explicitly activates laneOutputMode="oem".
+// A manual diagnostic session can also request a read-only observer.
 function runService(shmDir) {
     const dir = shmDir || DEFAULT_SHM_DIR;
     try { if (!fs.existsSync(dir)) fs.mkdirSync(dir); } catch (e) { /* ignore */ }
@@ -709,7 +1069,7 @@ function runService(shmDir) {
         checkScheduled = false;
         if (stopped) return;
         const ctrl = readJsonSafe(path.join(dir, 'control.json'), 15000);
-        const wantWorker = Boolean(ctrl && ctrl.active && ctrl.needLane !== false && ctrl.laneOutputMode === 'oem');
+        const wantWorker = wantsInjection(ctrl) || !!traceSession(ctrl);
         if (wantWorker && !worker) {
             try {
                 const child = childProcess.fork(__filename, ['--worker', dir], { stdio: 'ignore' });
@@ -766,13 +1126,14 @@ if (require.main === module) {
 }
 
 module.exports = {
+    laneJournal, wantsInjection, traceSession,
     buildInterfaceSchema,
     zeroValue,
     findLaneEndpoint,
     summarizeLaneSchema,
-    buildLanePayload,
+    applyLaneRange, buildLanePayload,
     decideLaneAction,
-    reassertDelay,
+    laneRecovery,
     connectSomeipProxy,
     sendLanesToProxy,
 };

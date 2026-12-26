@@ -17,7 +17,7 @@ const UPSTREAM_PINS = {
   idriveAppsRepo: 'robertnisipeanu/idrive-apps',
   idriveAppsCommit: '2cafdd61153b2b285aa34c2ba6c79347f2b53926',
   clusterRenderVersion: '2.9.12',
-  wazeOnClusterVersion: '2.9.12',
+  wazeOnClusterVersion: '2.9.15',
   robertnWazeAppVersion: '0.7.1'
 };
 
@@ -1273,6 +1273,7 @@ function patchHudJunctionOverlay(wocDir) {
           '    void poll_hud_junction(int64_t now_ms);',
           '    void maybe_export_preview(int64_t now_ms);',
           '    bool cluster_on_, hud_on_;',
+          '    bool sport_pause_ = false;',
           '    bool user_hud_on_ = false;',
           '    HudJunctionSpec hud_junc_;',
           '    int64_t last_hud_junc_ms_ = 0;',
@@ -1395,7 +1396,13 @@ function patchHudJunctionOverlay(wocDir) {
           '        return;',
           '    last_hud_junc_ms_ = now_ms;',
           '    const HudJunctionSpec next = read_cockpit_hud_junction();',
-          '    if (next != hud_junc_) {',
+          '    struct stat st{};',
+          '    const time_t t = std::time(nullptr);',
+          '    bool paused = false;',
+          '    for (const char *p : {"/dev/shm/cockpit-native-zoom-sport", "/tmp/cockpit-native-zoom-sport"})',
+          '        if (::stat(p, &st) == 0 && t >= st.st_mtime && t - st.st_mtime < 6) paused = true;',
+          '    if (next != hud_junc_ || paused != sport_pause_) {',
+          '        sport_pause_ = paused;',
           '        hud_junc_ = next;',
           '        follow();',
           '        if (hud_ && !user_hud_on_)',
@@ -1466,6 +1473,12 @@ function patchHudJunctionOverlay(wocDir) {
         '    s.cluster = cluster_on_;\n    s.hud = user_hud_on_;\n    if (!hud_ || !user_hud_on_) {',
         'waze-on-cluster/src/map_feeds.cpp status'
       );
+      // Keep the user's cluster request intact. follow() owns both feed lifetimes.
+      mfsc = '#include <ctime>\n' + mfsc;
+      mfsc = replaceExactOrThrow(mfsc, 'if (cluster_on_ != !!cluster_) {',
+        'const bool show_cluster = cluster_on_ && !sport_pause_;\n    if (show_cluster != !!cluster_) {', 'sport gate');
+      mfsc = replaceExactOrThrow(mfsc, 'if (cluster_on_) {', 'if (show_cluster) {', 'sport follow');
+      mfsc = replaceExactOrThrow(mfsc, 's.cluster = cluster_on_;', 's.cluster = !!cluster_;', 'sport status');
       fs.writeFileSync(mfscPath, mfsc, 'utf8');
     }
   }
@@ -1587,6 +1600,150 @@ function patchCompositorFullviewTests(crDir) {
   fs.writeFileSync(ctPath, ct, 'utf8');
 }
 
+function patchDisableDltAutoFollow(wocDir) {
+  // Surgical backport of robertnisipeanu/idrive-apps PR #438 (90302d3, waze-on-cluster@0.20.1):
+  // Reading DLT continuously during every wireless CarPlay/Android Auto session burns
+  // ~14-30% of a core in dlt-receive and ~4-9% in patchd (1000-2900 lines/s).
+  // Keep dlt-receive active ONLY while the owner opens an explicit capture window.
+  const patchdPath = path.join(wocDir, 'patch', 'patchd.js');
+  let patchd = fs.readFileSync(patchdPath, 'utf8');
+  if (patchd.indexOf('COCKPIT_NO_DLT_FOLLOW') === -1) {
+    patchd = replaceExactOrThrow(
+      patchd,
+      "function dltWanted() { return !quitting && (captureWindow || followState === 'open'); }",
+      "/* COCKPIT_NO_DLT_FOLLOW */\nfunction dltWanted() { return !quitting && captureWindow; }",
+      'patch/patchd.js dltWanted'
+    );
+    patchd = replaceExactOrThrow(
+      patchd,
+      [
+        'function followSync() {',
+        '    if (quitting) return;',
+        '    var now = monoMs(), session = projection.poll(now);',
+        '    if (session) {',
+        '        /* a session begins when none ran, or another app\'s or process\'s does */',
+        '        if (!followApp || followApp.name !== session.name || followApp.pid !== session.pid) followApp = { name: session.name, pid: session.pid, since: now };',
+        '        sessionSeen = now;',
+        '    }',
+        '    if (followApp && now - sessionSeen < SESSION_END_MS) {',
+        "        captureCommand({ cmd: 'follow', app: followApp.name, session: followApp.name + '-' + followApp.pid + '-' + followApp.since }, function () {});",
+        "    } else if (followState !== 'off') {",
+        '        followApp = null;',
+        "        captureCommand('unfollow', function (st) { if (st.state === 'unavailable') log('DLT follow: not ended yet (' + st.error + ')'); });",
+        '    } else followApp = null;',
+        '}'
+      ].join('\n'),
+      [
+        'function followSync() {',
+        '    if (quitting) return;',
+        '    followApp = null;',
+        "    if (followState !== 'off') {",
+        "        captureCommand('unfollow', function (st) { if (st.state === 'unavailable') log('DLT follow: not ended yet (' + st.error + ')'); });",
+        '    }',
+        '}'
+      ].join('\n'),
+      'patch/patchd.js followSync'
+    );
+    fs.writeFileSync(patchdPath, patchd, 'utf8');
+  }
+
+  // Keep upstream patchd_dlt_test.js aligned with PR #438 so CI `make test` passes.
+  const testPath = path.join(wocDir, 'patch', 'test', 'patchd_dlt_test.js');
+  if (fs.existsSync(testPath)) {
+    let t = fs.readFileSync(testPath, 'utf8');
+    if (t.indexOf('COCKPIT_NO_DLT_FOLLOW') === -1) {
+      t = replaceExactOrThrow(
+        t,
+        '    var until = Date.now() + 10000;\n    while (starts.length < 6 && Date.now() < until) {',
+        '    var backoffDeadline = Date.now() + 10000;\n    while (starts.length < 6 && Date.now() < backoffDeadline) {',
+        'patch/test/patchd_dlt_test.js backoffDeadline'
+      );
+      t = replaceExactOrThrow(
+        t,
+        "    ok('capture: asked for its follow while a session runs', fake.follows >= 2, fake.follows);",
+        "    /* COCKPIT_NO_DLT_FOLLOW */\n    ok('capture: no automatic follow while a session runs', fake.follows === 0, fake.follows);",
+        'patch/test/patchd_dlt_test.js capturePolls'
+      );
+      t = replaceExactOrThrow(
+        t,
+        '    var defaultCapture = fakeCapture(DEFAULT_CAPTURE_SOCK);',
+        "    var defaultCapture = fakeCapture(DEFAULT_CAPTURE_SOCK);\n    defaultCapture.state = 'open';",
+        'patch/test/patchd_dlt_test.js defaultCapture'
+      );
+      t = replaceExactOrThrow(
+        t,
+        [
+          '    await capturePolls();',
+          '    await sessionGates();',
+          '    await followRaces();'
+        ].join('\n'),
+        [
+          '    await capturePolls();',
+          '    await (async function cockpitWindowGates() {',
+          "        var fake = fakeCapture(path.join(dir, 'capture-w.sock'));",
+          "        var d = path.join(dir, 'gate-w'), env = session(d, true);",
+          "        setMode('hold');",
+          "        var p = startPatchd('gw', FAKE, Object.assign({ WOC_CAPTURE_SOCK: path.join(dir, 'capture-w.sock') }, env));",
+          "        await waitFor(p, 'patchd up', function (r) { return r; });",
+          '        await sleep(600);',
+          '        var r = await logs(p);',
+          "        ok('session without capture window: no follow, no dlt-receive', fake.follows === 0 && r.dlt.runs === 0 && r.dlt.state === 'idle',",
+          "            'follows=' + fake.follows + ' ' + JSON.stringify(r.dlt));",
+          "        fake.state = 'open';",
+          "        r = await waitFor(p, 'window opens dlt-receive', function (r) { return r.dlt.runs === 1; });",
+          "        fake.state = 'closed';",
+          "        await waitFor(p, 'patchd observes window closed', function (r) { return r.dlt.window && r.dlt.window.state === 'closed'; });",
+          "        setMode('quit');",
+          "        r = await waitFor(p, 'window closed: dlt-receive returns idle', function (r) { return r.dlt.state === 'idle'; });",
+          '        await sleep(300);',
+          '        r = await logs(p);',
+          "        ok('window closed: dlt-receive stays idle', r.dlt.runs === 1 && r.dlt.state === 'idle', JSON.stringify(r.dlt));",
+          "        fake.state = 'open';",
+          '        fake.delay = 800;',
+          '        var c = await client(p);',
+          '        for (var wi = 0; wi < 100 && !fake.held; wi++) await sleep(20);',
+          "        c.c.write('{\"cmd\":\"capture-stop\"}\\n');",
+          '        for (wi = 0; wi < 100 && fake.held; wi++) await sleep(20);',
+          '        await sleep(300);',
+          '        r = await logs(p);',
+          "        ok('stale status before stop does not start dlt-receive', r.dlt.runs === 1 && r.dlt.state === 'idle', JSON.stringify(r.dlt));",
+          '        c.c.destroy();',
+          "        p.child.kill('SIGTERM');",
+          '        fake.server.close();',
+          "        var f2 = fakeCapture(path.join(dir, 'capture-w2.sock'));",
+          "        f2.follow = 'open';",
+          '        f2.failUnfollow = 2;',
+          "        var p2 = startPatchd('gw2', FAKE, Object.assign({ WOC_CAPTURE_SOCK: path.join(dir, 'capture-w2.sock') }, env));",
+          "        await waitFor(p2, 'residual patchd up', function (r) { return r; });",
+          "        await until(function () { return f2.follow === 'off'; });",
+          '        await sleep(300);',
+          '        var r2 = await logs(p2);',
+          "        ok('residual follow unfollowed after retries without starting follow', f2.unfollows === 3 && f2.follows === 0 &&",
+          "            count(r2.patchd, /DLT follow: off/) === 1 && r2.dlt.runs === 0,",
+          "            'unfollows=' + f2.unfollows + ' follows=' + f2.follows + ' ' + JSON.stringify(r2.dlt));",
+          "        f2.follow = 'open';",
+          '        f2.delay = 800;',
+          '        var c2 = await client(p2);',
+          '        for (wi = 0; wi < 100 && !f2.held; wi++) await sleep(20);',
+          "        c2.c.write('{\"cmd\":\"capture-status\"}\\n');",
+          '        for (wi = 0; wi < 200 && f2.held; wi++) await sleep(20);',
+          "        await until(function () { return f2.follow === 'off'; });",
+          '        await sleep(300);',
+          '        r2 = await logs(p2);',
+          "        ok('late follow status does not restart follow or dlt-receive', f2.follow === 'off' && f2.follows === 0 && r2.dlt.runs === 0,",
+          "            'follow=' + f2.follow + ' follows=' + f2.follows + ' ' + JSON.stringify(r2.dlt));",
+          '        c2.c.destroy();',
+          "        p2.child.kill('SIGTERM');",
+          '        f2.server.close();',
+          '    })();'
+        ].join('\n'),
+        'patch/test/patchd_dlt_test.js main'
+      );
+      fs.writeFileSync(testPath, t, 'utf8');
+    }
+  }
+}
+
 function patchIdriveApps(rootDir) {
   const crDir = path.join(rootDir, 'native', 'cluster-render');
   const wocDir = path.join(rootDir, 'native', 'waze-on-cluster');
@@ -1612,6 +1769,20 @@ function patchIdriveApps(rootDir) {
   const wocConfPath = path.join(wocDir, 'waze-on-cluster.conf');
   let wocConf = fs.readFileSync(wocConfPath, 'utf8');
   wocConf = setIniLine(wocConf, 'tex_size', '1632x720');
+  // Preserve explicit saved choices. Only change the fallback used on first install.
+  wocConf = setIniLine(wocConf, 'turn_card', 'off');
+  // The upstream test checks the shipped config separately from the library
+  // default. Keep the latter test and all explicit mode tests intact.
+  const keysTest = path.join(wocDir, 'test', 'keys_test.cpp');
+  if (fs.existsSync(keysTest)) {
+    const original = fs.readFileSync(keysTest, 'utf8');
+    const expected = 'ok("Cockpit+ ships with the map turn card off", shipped.str("turn_card") == "off");';
+    if (!original.includes(expected)) {
+      fs.writeFileSync(keysTest, replaceExactOrThrow(original,
+        'ok("the turn card at the top as shipped", shipped.str("turn_card") == "top");',
+        expected, 'test/keys_test.cpp'), 'utf8');
+    }
+  }
   wocConf = setIniLine(wocConf, 'idle_ms', '120000');
   wocConf = setIniLine(wocConf, 'stall_ms', '60000');
   fs.writeFileSync(wocConfPath, wocConf, 'utf8');
@@ -1687,6 +1858,9 @@ function patchIdriveApps(rootDir) {
     }
     fs.writeFileSync(patchdPath, patchd, 'utf8');
   }
+
+  // 4b. Backport PR #438 (90302d3): disable continuous DLT auto-follow during wireless CarPlay/AA
+  patchDisableDltAutoFollow(wocDir);
 
   // 5. Bump waze-on-cluster SemVer (> 2.0.29 forks), ensure uninstallable & align app release/UI
   const wocCompPath = path.join(wocDir, 'component.json');
@@ -1767,5 +1941,6 @@ module.exports = {
   patchHostVideoMask,
   patchNativeMapZoom,
   patchHudJunctionOverlay,
+  patchDisableDltAutoFollow,
   patchIdriveApps
 };

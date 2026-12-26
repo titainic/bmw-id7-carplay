@@ -14,6 +14,7 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
+Nice=10
 User=hmi_5000
 Group=hmi_5000
 SupplementaryGroups=tm_oap_app
@@ -21,6 +22,9 @@ ExecStart=/usr/bin/node /var/opt/carplay-speed-hud/speed_hud.js
 Restart=always
 RestartSec=5
 TimeoutStopSec=5s
+KillMode=mixed
+SuccessExitStatus=SIGTERM
+MemoryLimit=128M
 LimitCORE=1
 StandardOutput=journal
 StandardError=journal
